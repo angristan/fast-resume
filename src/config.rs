@@ -8,7 +8,7 @@ use serde_json::Value;
 use once_cell::sync::Lazy;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const INDEX_SCHEMA_VERSION: u32 = 28;
+pub const INDEX_SCHEMA_VERSION: u32 = 29;
 
 pub const AGENT_ORDER: [&str; 14] = [
     "antigravity",
@@ -216,6 +216,10 @@ pub fn antigravity_dir() -> PathBuf {
 
 pub fn cursor_chats_dir() -> PathBuf {
     home_dir().join(".cursor").join("chats")
+}
+
+pub fn cursor_projects_dir() -> PathBuf {
+    home_dir().join(".cursor").join("projects")
 }
 
 pub fn fx_sessions_dir() -> PathBuf {
