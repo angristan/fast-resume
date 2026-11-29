@@ -215,7 +215,12 @@ impl VibeAdapter {
                 .get("auto_approve")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-        let timestamp = parse_datetime(&string_at(&metadata, &["start_time"]))
+        // Show the last activity, like other agents. Sessions that never
+        // ended only carry `start_time`.
+        let timestamp = ["end_time", "start_time"]
+            .into_iter()
+            .filter_map(|key| parse_datetime(&string_at(&metadata, &[key])))
+            .max()
             .unwrap_or_else(|| file_timestamp(&metadata_file));
         let mut title = string_at(&metadata, &["title"]);
 
@@ -347,7 +352,8 @@ mod tests {
                 "session_id": "vibe-1",
                 "environment": {"working_directory": "/work/vibe"},
                 "config": {"auto_approve": true},
-                "start_time": "2026-01-01T00:00:00Z"
+                "start_time": "2026-01-01T00:00:00Z",
+                "end_time": "2026-01-02T09:30:00Z"
             })
             .to_string(),
         )
@@ -367,6 +373,8 @@ mod tests {
         assert_eq!(sessions[0].id, "vibe-1");
         assert_eq!(sessions[0].title, "Please build the feature");
         assert_eq!(sessions[0].directory, "/work/vibe");
+        // The list shows the last activity, not the start time.
+        assert_eq!(sessions[0].timestamp.timestamp(), 1_767_346_200); // 2026-01-02T09:30:00Z
         assert!(sessions[0].yolo);
         assert_eq!(
             adapter.resume_command(&sessions[0], true),
