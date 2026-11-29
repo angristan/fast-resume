@@ -298,7 +298,10 @@ pub(super) fn parse_session(agent: &'static str, session_dir: &Path) -> UnifiedP
     } else {
         title
     };
-    let timestamp = timestamp_from_ms(value_i64_at(&projection.session, &["createdAt"]))
+    let timestamp = ["updatedAt", "createdAt"]
+        .into_iter()
+        .filter_map(|key| timestamp_from_ms(value_i64_at(&projection.session, &[key])))
+        .max()
         .unwrap_or_else(|| file_timestamp(&session_dir.join("CURRENT")));
 
     let mut session = Session::new(
@@ -614,7 +617,7 @@ mod tests {
                     {"op": "append_entry", "entry": message("u2", "user", "Follow-up question")},
                     {"op": "append_entry", "entry": message("tmp", "assistant", "Dropped draft")},
                     {"op": "remove_entry", "id": "tmp"},
-                    {"op": "set_envelope", "state": {"session": {"id": "unified-1", "title": "Store port", "createdAt": 1_784_110_800_000_i64}, "history": {"entries": []}}},
+                    {"op": "set_envelope", "state": {"session": {"id": "unified-1", "title": "Store port", "createdAt": 1_784_110_800_000_i64, "updatedAt": 1_784_197_200_000_i64}, "history": {"entries": []}}},
                 ]),
             ),
             r#"{"type":"projection_delta","sequence":6,"payload":{"delta":[{"op":"append_entry","#
@@ -631,7 +634,7 @@ mod tests {
         assert_eq!(session.title, "Store port");
         assert_eq!(session.directory, "/work/vibe");
         assert!(session.yolo);
-        assert_eq!(session.timestamp.timestamp_millis(), 1_784_110_800_000);
+        assert_eq!(session.timestamp.timestamp_millis(), 1_784_197_200_000);
         assert_eq!(
             session.content,
             "» Port the parser to the new store\n\n  Final answer\n\n» Follow-up question"
@@ -766,6 +769,10 @@ mod tests {
         );
         let adapter = adapter(&sessions_dir);
         let first = adapter.find_sessions_incremental(&KnownSessions::new());
+        assert_eq!(
+            first.new_or_modified[0].timestamp.timestamp_millis(),
+            1_784_110_800_000
+        );
         let indexed_mtime = first.new_or_modified[0].mtime;
         let mut known = KnownSessions::new();
         known.insert(("vibe".to_string(), "live".to_string()), indexed_mtime);
