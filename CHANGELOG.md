@@ -1,3 +1,9 @@
+## [2.15.1](https://github.com/angristan/fast-resume/compare/v2.15.0...v2.15.1) (2026-11-29)
+
+### Bug Fixes
+
+* **vibe:** show last activity time for sessions ([#117](https://github.com/angristan/fast-resume/issues/117)) ([0a09aba](https://github.com/angristan/fast-resume/commit/0a09abafd177c6083fbdc4a7a22ef19e854b8d00))
+
 # [2.15.0](https://github.com/angristan/fast-resume/compare/v2.14.5...v2.15.0) (2026-11-26)
 
 ### Features
