@@ -10,7 +10,7 @@ use once_cell::sync::Lazy;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const INDEX_SCHEMA_VERSION: u32 = 28;
 
-pub const AGENT_ORDER: [&str; 13] = [
+pub const AGENT_ORDER: [&str; 14] = [
     "antigravity",
     "claude",
     "codex",
@@ -19,6 +19,7 @@ pub const AGENT_ORDER: [&str; 13] = [
     "cursor",
     "fx",
     "grok",
+    "hermes",
     "kimi",
     "opencode",
     "pi",
@@ -88,6 +89,15 @@ pub static AGENTS: Lazy<HashMap<&'static str, AgentConfig>> = Lazy::new(|| {
                 badge: "grok",
                 color: ratatui::style::Color::Rgb(255, 255, 255),
                 light_color: ratatui::style::Color::Rgb(30, 30, 30),
+            },
+        ),
+        (
+            "hermes",
+            AgentConfig {
+                name: "hermes",
+                badge: "hermes",
+                color: ratatui::style::Color::Rgb(255, 191, 0),
+                light_color: ratatui::style::Color::Rgb(169, 126, 16),
             },
         ),
         (
@@ -219,6 +229,14 @@ pub fn grok_sessions_dir() -> PathBuf {
     env_path("GROK_HOME")
         .unwrap_or_else(|| home_dir().join(".grok"))
         .join("sessions")
+}
+
+pub fn hermes_dir() -> PathBuf {
+    env_path("HERMES_HOME").unwrap_or_else(|| home_dir().join(".hermes"))
+}
+
+pub fn hermes_db() -> PathBuf {
+    hermes_dir().join("state.db")
 }
 
 pub fn kimi_sessions_dir() -> PathBuf {

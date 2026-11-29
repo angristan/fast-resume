@@ -11,6 +11,7 @@ mod crush;
 mod cursor;
 mod fx;
 mod grok;
+mod hermes;
 mod kimi;
 mod opencode;
 mod pi;
@@ -26,6 +27,7 @@ pub use crush::CrushAdapter;
 pub use cursor::CursorAdapter;
 pub use fx::FxAdapter;
 pub use grok::GrokAdapter;
+pub use hermes::HermesAdapter;
 pub use kimi::KimiAdapter;
 pub use opencode::OpenCodeAdapter;
 pub use pi::PiAdapter;
@@ -96,6 +98,7 @@ pub fn all_adapters() -> Vec<Box<dyn Adapter>> {
         Box::new(CursorAdapter::default()),
         Box::new(FxAdapter::default()),
         Box::new(GrokAdapter::default()),
+        Box::new(HermesAdapter::default()),
         Box::new(KimiAdapter::default()),
         Box::new(OpenCodeAdapter::default()),
         Box::new(PiAdapter::default()),

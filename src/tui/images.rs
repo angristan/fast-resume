@@ -189,6 +189,7 @@ fn agent_asset_bytes(agent: &str) -> Option<&'static [u8]> {
         "cursor" => Some(include_bytes!("../../assets/agents/cursor.png")),
         "fx" => Some(include_bytes!("../../assets/agents/fx.png")),
         "grok" => Some(include_bytes!("../../assets/agents/grok.png")),
+        "hermes" => Some(include_bytes!("../../assets/agents/hermes.png")),
         "kimi" => Some(include_bytes!("../../assets/agents/kimi.png")),
         "opencode" => Some(include_bytes!("../../assets/agents/opencode.png")),
         "pi" => Some(include_bytes!("../../assets/agents/pi.png")),
