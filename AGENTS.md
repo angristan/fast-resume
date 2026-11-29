@@ -14,6 +14,7 @@
 - Do not serialize `model::Session` directly. It contains conversation content and internal refresh fields.
 - Keep index writes behind the cross-process coordination in `index.rs`. Reload the manual Tantivy reader after another process can commit.
 - Adapter scans must not delete good indexed data after partial files, malformed rows, inaccessible paths, or incomplete scans.
+- Bump `INDEX_SCHEMA_VERSION` in `src/config.rs` when a change alters what gets indexed for existing session files: title, timestamp, directory, content, yolo flag, or which sessions are skipped. Incremental refresh only parses files that changed, so without the bump, existing indexes keep the old values.
 - Index user and assistant conversation text. Exclude system payloads, large tool results, and unrelated local command output.
 - Tests must use synthetic session data under `TempDir`. Do not depend on a developer's real agent history or home directory.
 
