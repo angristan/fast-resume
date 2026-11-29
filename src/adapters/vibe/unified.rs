@@ -298,8 +298,6 @@ pub(super) fn parse_session(agent: &'static str, session_dir: &Path) -> UnifiedP
     } else {
         title
     };
-    // Show the last activity, like other agents. Older projections may only
-    // carry `createdAt`.
     let timestamp = ["updatedAt", "createdAt"]
         .into_iter()
         .filter_map(|key| timestamp_from_ms(value_i64_at(&projection.session, &[key])))
@@ -636,7 +634,6 @@ mod tests {
         assert_eq!(session.title, "Store port");
         assert_eq!(session.directory, "/work/vibe");
         assert!(session.yolo);
-        // The list shows the last activity, not the creation time.
         assert_eq!(session.timestamp.timestamp_millis(), 1_784_197_200_000);
         assert_eq!(
             session.content,
@@ -772,7 +769,6 @@ mod tests {
         );
         let adapter = adapter(&sessions_dir);
         let first = adapter.find_sessions_incremental(&KnownSessions::new());
-        // Without `updatedAt`, the creation time is used.
         assert_eq!(
             first.new_or_modified[0].timestamp.timestamp_millis(),
             1_784_110_800_000
