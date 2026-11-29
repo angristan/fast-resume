@@ -1,3 +1,9 @@
+## [2.15.2](https://github.com/angristan/fast-resume/compare/v2.15.1...v2.15.2) (2026-11-29)
+
+### Bug Fixes
+
+* **index:** rebuild indexes for new vibe timestamps ([#118](https://github.com/angristan/fast-resume/issues/118)) ([92460c3](https://github.com/angristan/fast-resume/commit/92460c3524b926ef22c47a3acf1341539e218c98)), closes [#117](https://github.com/angristan/fast-resume/issues/117)
+
 ## [2.15.1](https://github.com/angristan/fast-resume/compare/v2.15.0...v2.15.1) (2026-11-29)
 
 ### Bug Fixes
