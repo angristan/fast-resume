@@ -41,7 +41,7 @@ use super::super::shared::{
 pub(super) const UNIFIED_DIRNAME: &str = "unified";
 
 /// Agent profile that Vibe resumes with `--agent auto-approve`.
-const AUTO_APPROVE_AGENT: &str = "auto-approve";
+pub(super) const AUTO_APPROVE_AGENT: &str = "auto-approve";
 
 /// Outcome of reading one unified session directory.
 pub(super) enum UnifiedParse {
