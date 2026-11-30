@@ -197,6 +197,7 @@ Press `F1` in the TUI to show all keyboard shortcuts.
 | `Alt`+`+` / `Alt`+`-` | Scroll the preview pane |
 | Mouse wheel | Scroll the list or preview under the pointer |
 | `Ctrl+Y` | Copy the complete resume command |
+| `Ctrl+O` | Copy the session ID |
 | `F1` | Show or close keyboard help |
 | `Esc` / `Ctrl+C` | Quit |
 

@@ -66,7 +66,7 @@ fr --stats
 fr --rebuild
 ```
 
-Inside the TUI, use the arrow keys to select a session and press `Enter` to resume it. `Tab` completes filters or cycles agents, `Ctrl+P` toggles the preview, and `Ctrl+Y` copies the resume command.
+Inside the TUI, use the arrow keys to select a session and press `Enter` to resume it. `Tab` completes filters or cycles agents, `Ctrl+P` toggles the preview, `Ctrl+Y` copies the resume command, and `Ctrl+O` copies the session ID.
 
 ## Agent usage
 
