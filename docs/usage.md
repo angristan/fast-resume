@@ -200,6 +200,8 @@ Press `F1` in the TUI to show all keyboard shortcuts.
 | `F1` | Show or close keyboard help |
 | `Esc` / `Ctrl+C` | Quit |
 
+When the system clipboard is unavailable, for example over SSH, `Ctrl+Y` asks the terminal to copy with an OSC 52 escape sequence. The terminal must support OSC 52, and terminal multiplexers such as tmux must be configured to pass it through.
+
 ### Yolo confirmation
 
 | Key | Action |

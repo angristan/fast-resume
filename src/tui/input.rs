@@ -1,6 +1,10 @@
+use std::io;
+
 use anyhow::Result;
 use arboard::Clipboard;
+use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::execute;
 
 use crate::adapters::adapter_for;
 
@@ -173,10 +177,18 @@ fn finish_action(
             } else {
                 format!("cd {} && {}", shell_quote(&session.directory), command)
             };
-            match Clipboard::new().and_then(|mut clipboard| clipboard.set_text(full.clone())) {
-                Ok(()) => state.status = format!("copied: {full}"),
-                Err(_) => state.status = format!("clipboard unavailable: {full}"),
-            }
+            // Without a local clipboard (SSH, headless hosts), OSC 52 asks the
+            // terminal to copy instead. Terminals do not acknowledge it, so
+            // delivery is best effort.
+            let copied = Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_text(full.clone()))
+                .is_ok()
+                || execute!(io::stdout(), CopyToClipboard::to_clipboard_from(&full)).is_ok();
+            state.status = if copied {
+                format!("copied: {full}")
+            } else {
+                format!("clipboard unavailable: {full}")
+            };
             Ok(None)
         }
     }
