@@ -115,10 +115,13 @@ impl CodexAdapter {
                     if role == "user" || role == "assistant" {
                         let role_prefix = if role == "user" { "» " } else { "  " };
                         if let Some(content) = payload.get("content") {
-                            for text in content_texts(content) {
-                                if text.trim_start().starts_with("<environment_context>") {
-                                    continue;
-                                }
+                            let texts = content_texts(content);
+                            if role == "user"
+                                && texts.iter().any(|text| is_injected_user_text(text))
+                            {
+                                continue;
+                            }
+                            for text in texts {
                                 if role == "user" && string_at(payload, &["type"]) == "message" {
                                     response_user_prompts.push(text.clone());
                                 }
@@ -314,6 +317,62 @@ fn first_session_meta(path: &Path) -> Option<Value> {
 /// Reviews, guardian checks, and spawned threads, which `codex resume` does not list.
 fn is_subagent_meta(meta: &Value) -> bool {
     meta.pointer("/source/subagent").is_some()
+}
+
+/// Start and end markers of context that Codex injects as user messages.
+/// Mirrors Codex's `CONTEXTUAL_USER_FRAGMENT_MATCHERS`, plus the legacy
+/// `<user_instructions>` wrapper and the `<user_action>` review summary that
+/// Codex records after `/review`.
+const INJECTED_USER_MARKERS: &[(&str, &str)] = &[
+    ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
+    ("<user_instructions>", "</user_instructions>"),
+    ("<environment_context>", "</environment_context>"),
+    ("<skill>", "</skill>"),
+    ("<user_shell_command>", "</user_shell_command>"),
+    ("<turn_aborted>", "</turn_aborted>"),
+    ("<subagent_notification>", "</subagent_notification>"),
+    (
+        "<agent_message_board_notification>",
+        "</agent_message_board_notification>",
+    ),
+    ("<codex_internal_context", "</codex_internal_context>"),
+    ("<goal_context>", "</goal_context>"),
+    ("<recommended_plugins>", "</recommended_plugins>"),
+    ("<hook_prompt", "</hook_prompt>"),
+    ("<user_action>", "</user_action>"),
+    (
+        "Warning: apply_patch was requested via ",
+        "Use the apply_patch tool instead of exec_command.",
+    ),
+];
+
+const INJECTED_USER_PREFIXES: &[&str] = &[
+    "Warning: The maximum number of unified exec processes you can keep open is",
+    "Warning: Your account was flagged for potentially high-risk cyber activity",
+];
+
+fn is_injected_user_text(text: &str) -> bool {
+    let text = text.trim();
+    let has_marker = |marker: &str, at_start: bool| {
+        let candidate = if at_start {
+            text.get(..marker.len())
+        } else {
+            text.len()
+                .checked_sub(marker.len())
+                .and_then(|start| text.get(start..))
+        };
+        candidate.is_some_and(|candidate| candidate.eq_ignore_ascii_case(marker))
+    };
+    INJECTED_USER_MARKERS
+        .iter()
+        .any(|(start, end)| has_marker(start, true) && has_marker(end, false))
+        || INJECTED_USER_PREFIXES
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+        || text
+            .strip_prefix("<external_")
+            .and_then(|rest| rest.split_once('>'))
+            .is_some_and(|(key, rest)| rest.ends_with(&format!("</external_{key}>")))
 }
 
 #[cfg(test)]
@@ -592,6 +651,135 @@ mod tests {
         assert_eq!(sessions[0].title, "First modern prompt");
         assert_eq!(sessions[0].message_count, 2);
         assert!(sessions[0].content.contains("First modern answer"));
+    }
+
+    fn user_item(texts: &[&str]) -> Value {
+        let content: Vec<_> = texts
+            .iter()
+            .map(|text| json!({"type": "input_text", "text": text}))
+            .collect();
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": content}})
+    }
+
+    fn assistant_item(text: &str) -> Value {
+        json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}})
+    }
+
+    const AGENTS_MD: &str = "# AGENTS.md instructions for /work/app\n\n<INSTRUCTIONS>\n- Use app/Actions for backend code.\n\n</INSTRUCTIONS>";
+    const ENVIRONMENT: &str = "<environment_context>\n  <cwd>/work/app</cwd>\n  <shell>zsh</shell>\n</environment_context>";
+    const REVIEW_SUMMARY: &str = "<user_action>\n  <context>User initiated a review task. Here's the full review output from reviewer model. User may select one or more comments to resolve.</context>\n  <action>review</action>\n  <results>\n  No regressions found.\n  </results>\n  </user_action>";
+
+    #[test]
+    fn skips_injected_user_context_in_response_items() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        fs::create_dir_all(sessions_dir.join("2026/06/21")).unwrap();
+        write_jsonl(
+            &sessions_dir.join("2026/06/21/rollout-2026-06-21T10-00-00-injected.jsonl"),
+            &[
+                json!({"type": "session_meta", "payload": {"id": "injected", "cwd": "/work/app", "cli_version": "0.65.0", "source": "cli"}}),
+                user_item(&[AGENTS_MD]),
+                user_item(&[ENVIRONMENT]),
+                user_item(&["hi"]),
+                assistant_item("Hi! What can I do for you in this repo?"),
+                user_item(&[
+                    "<turn_aborted>\n  <turn_id>4</turn_id>\n  <reason>interrupted</reason>\n</turn_aborted>",
+                ]),
+                user_item(&[
+                    "<user_shell_command>\n<command>\nls\n</command>\n<result>\nExit code: 0\n</result>\n</user_shell_command>",
+                ]),
+                user_item(&[
+                    "<skill>\n<name>pdf</name>\n<path>/skills/pdf/SKILL.md</path>\n---\nname: pdf\n\n</skill>",
+                ]),
+                user_item(&[
+                    "<subagent_notification>\n{\"agent_path\":\"019d\",\"status\":\"shutdown\"}\n</subagent_notification>",
+                ]),
+                user_item(&[
+                    "<external_codex_apps_open_page>{\"page_id\":null}</external_codex_apps_open_page>",
+                ]),
+                user_item(&[
+                    "Warning: apply_patch was requested via exec_command. Use the apply_patch tool instead of exec_command.",
+                ]),
+                user_item(&[
+                    "<recommended_plugins>\n- Teams (teams@openai-curated-remote)\n</recommended_plugins>",
+                    AGENTS_MD,
+                    ENVIRONMENT,
+                ]),
+                user_item(&["<skill> tags break the parser"]),
+                user_item(&[REVIEW_SUMMARY]),
+                assistant_item("No regressions found in the diff."),
+            ],
+        );
+
+        let adapter = CodexAdapter::new(sessions_dir, temp.path().join("session_index.jsonl"));
+        let sessions = adapter.find_sessions();
+
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.title, "hi");
+        assert_eq!(session.message_count, 2);
+        assert!(session.content.contains("» <skill> tags break the parser"));
+        assert!(
+            session
+                .content
+                .contains("No regressions found in the diff.")
+        );
+        for injected in [
+            "AGENTS.md",
+            "<environment_context>",
+            "<turn_aborted>",
+            "<user_shell_command>",
+            "SKILL.md",
+            "<subagent_notification>",
+            "<external_codex_apps_open_page>",
+            "Warning: apply_patch",
+            "<recommended_plugins>",
+            "<user_action>",
+        ] {
+            assert!(!session.content.contains(injected), "indexed {injected}");
+        }
+    }
+
+    #[test]
+    fn skips_sessions_with_only_injected_user_context() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        let day_dir = sessions_dir.join("2025/12/09");
+        fs::create_dir_all(&day_dir).unwrap();
+        write_jsonl(
+            &day_dir.join("rollout-2025-12-09T10-00-00-legacy.jsonl"),
+            &[
+                json!({"type": "session_meta", "payload": {"id": "legacy", "cwd": "/work/app", "cli_version": "0.47.0", "source": "cli"}}),
+                user_item(&[
+                    "<user_instructions>\n\n- Use app/Actions for backend code.\n\n\n</user_instructions>",
+                ]),
+                user_item(&[ENVIRONMENT]),
+            ],
+        );
+        write_jsonl(
+            &day_dir.join("rollout-2025-12-09T11-00-00-review.jsonl"),
+            &[
+                json!({"type": "session_meta", "payload": {"id": "review", "cwd": "/work/app", "cli_version": "0.66.0", "source": "cli"}}),
+                user_item(&[AGENTS_MD]),
+                user_item(&[ENVIRONMENT]),
+                user_item(&[REVIEW_SUMMARY]),
+                assistant_item("No regressions found in the diff."),
+            ],
+        );
+        let adapter = CodexAdapter::new(sessions_dir, temp.path().join("session_index.jsonl"));
+        let known: KnownSessions = ["legacy", "review"]
+            .into_iter()
+            .map(|id| (("codex".to_string(), id.to_string()), 0.0))
+            .collect();
+
+        let full = adapter.find_sessions();
+        let scan = adapter.find_sessions_incremental(&known);
+
+        assert!(full.is_empty());
+        assert!(scan.new_or_modified.is_empty());
+        let mut deleted = scan.deleted_ids;
+        deleted.sort();
+        assert_eq!(deleted, ["legacy", "review"]);
     }
 
     #[test]
