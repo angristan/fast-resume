@@ -297,60 +297,40 @@ fn workspace_name(path: &Path) -> Option<String> {
     name.or(summary)
 }
 
-/// Parses a single-line YAML string scalar: plain, 'single' or "double"
-/// quoted. Other forms return None.
+/// Parses a single-line YAML string: plain, 'single' or "double" quoted.
+/// Returns None for anything else, so the title falls back to the prompt.
 fn yaml_scalar(value: &str) -> Option<String> {
     if let Some(body) = value.strip_prefix('\'') {
         let body = body.strip_suffix('\'')?;
         return (!body.replace("''", "").contains('\'')).then(|| body.replace("''", "'"));
     }
     if let Some(body) = value.strip_prefix('"') {
-        return yaml_double_quoted(body);
+        let mut chars = body.strip_suffix('"')?.chars();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            out.push(match c {
+                '"' => return None,
+                '\\' => match chars.next()? {
+                    'n' => '\n',
+                    't' => '\t',
+                    'u' => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        let code = u32::from_str_radix(&hex, 16).ok();
+                        code.filter(|_| hex.len() == 4).and_then(char::from_u32)?
+                    }
+                    escaped @ ('"' | '\\' | '/') => escaped,
+                    _ => return None,
+                },
+                c => c,
+            });
+        }
+        return Some(out);
     }
     if value.starts_with(['|', '>', '[', '{', '&', '*', '!', '%', '@', '`']) {
         return None;
     }
     let value = value.split(" #").next().unwrap_or_default().trim_end();
     (!matches!(value, "~" | "null" | "Null" | "NULL")).then(|| value.to_string())
-}
-
-fn yaml_double_quoted(body: &str) -> Option<String> {
-    let mut chars = body.chars();
-    let mut out = String::new();
-    loop {
-        match chars.next()? {
-            '"' => return chars.as_str().is_empty().then_some(out),
-            '\\' => out.push(match chars.next()? {
-                '0' => '\0',
-                'a' => '\x07',
-                'b' => '\x08',
-                't' | '\t' => '\t',
-                'n' => '\n',
-                'v' => '\x0b',
-                'f' => '\x0c',
-                'r' => '\r',
-                'e' => '\x1b',
-                'N' => '\u{85}',
-                '_' => '\u{a0}',
-                'L' => '\u{2028}',
-                'P' => '\u{2029}',
-                'x' => hex_char(&mut chars, 2)?,
-                'u' => hex_char(&mut chars, 4)?,
-                'U' => hex_char(&mut chars, 8)?,
-                escaped @ (' ' | '"' | '/' | '\\') => escaped,
-                _ => return None,
-            }),
-            c => out.push(c),
-        }
-    }
-}
-
-fn hex_char(chars: &mut std::str::Chars<'_>, len: usize) -> Option<char> {
-    let digits: String = chars.take(len).collect();
-    if digits.len() != len || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    char::from_u32(u32::from_str_radix(&digits, 16).ok()?)
 }
 
 #[cfg(test)]
@@ -449,6 +429,11 @@ mod tests {
                 "escaped",
                 Some(r#"name: "Fix \"login\" caf\u00e9 \\ it's done""#),
                 r#"Fix "login" café \ it's done"#,
+            ),
+            (
+                "rare-escape",
+                Some(r#"name: "Bell \a""#),
+                "Prompt for rare-escape",
             ),
             (
                 "legacy",
