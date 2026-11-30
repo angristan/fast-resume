@@ -234,10 +234,11 @@ impl VibeAdapter {
                     continue;
                 };
                 let role = string_at(&msg, &["role"]);
-                if role == "system" {
-                    continue;
-                }
-                let role_prefix = if role == "user" { "» " } else { "  " };
+                let role_prefix = match role.as_str() {
+                    "user" => "» ",
+                    "assistant" => "  ",
+                    _ => continue,
+                };
                 if let Some(content) = msg.get("content") {
                     for text in content_texts(content) {
                         if role == "user" && first_user.is_empty() {
@@ -377,6 +378,63 @@ mod tests {
             adapter.resume_command(&sessions[0], true),
             vec!["vibe", "--agent", "auto-approve", "--resume", "vibe-1"]
         );
+    }
+
+    #[test]
+    fn indexes_only_user_and_assistant_rows() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        let session_dir = sessions_dir.join("session_20260101_000000_tools");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join("meta.json"),
+            json!({
+                "session_id": "tools",
+                "environment": {"working_directory": "/work/tools"},
+                "start_time": "2026-01-01T00:00:00Z",
+                "end_time": "2026-01-01T00:05:00Z",
+                "total_messages": 6
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_jsonl(
+            &session_dir.join("messages.jsonl"),
+            &[
+                json!({"role": "system", "content": "System prompt payload"}),
+                json!({"role": "user", "content": "Read the config file", "message_id": "u1"}),
+                json!({
+                    "role": "assistant",
+                    "content": null,
+                    "message_id": "a1",
+                    "tool_calls": [{
+                        "id": "call1",
+                        "index": 0,
+                        "function": {"name": "read_file", "arguments": "{\"path\": \"argument_marker.toml\"}"},
+                        "type": "function"
+                    }]
+                }),
+                json!({
+                    "role": "tool",
+                    "content": "path: /work/tools/config.toml\ncontent: TOOL_RESULT_MARKER = true",
+                    "name": "read_file",
+                    "tool_call_id": "call1"
+                }),
+                json!({"role": "assistant", "content": "The config enables the flag.", "message_id": "a2"}),
+            ],
+        );
+        let adapter = VibeAdapter { sessions_dir };
+
+        let scan = adapter.find_sessions_incremental(&KnownSessions::new());
+
+        assert_eq!(scan.new_or_modified.len(), 1);
+        let session = &scan.new_or_modified[0];
+        assert_eq!(session.title, "Read the config file");
+        assert_eq!(
+            session.content,
+            "» Read the config file\n\n  The config enables the flag."
+        );
+        assert_eq!(session.message_count, 2);
     }
 
     #[test]
