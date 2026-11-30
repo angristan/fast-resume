@@ -17,7 +17,7 @@ use super::{Adapter, IncrementalScan, KnownSessions, SessionCallback};
 
 mod unified;
 
-use unified::UnifiedParse;
+use unified::{AUTO_APPROVE_AGENT, UnifiedParse};
 
 /// Reads both Vibe session stores under `~/.vibe/logs/session`: legacy
 /// `session_*` folders and the Unified Harness store in `unified/`.
@@ -214,7 +214,8 @@ impl VibeAdapter {
             || metadata
                 .get("auto_approve")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(false)
+            || string_at(&metadata, &["agent_profile", "name"]) == AUTO_APPROVE_AGENT;
         let timestamp = ["end_time", "start_time"]
             .into_iter()
             .filter_map(|key| parse_datetime(&string_at(&metadata, &[key])))
@@ -435,6 +436,99 @@ mod tests {
             "» Read the config file\n\n  The config enables the flag."
         );
         assert_eq!(session.message_count, 2);
+    }
+
+    #[test]
+    fn auto_approve_agent_profile_marks_legacy_session_yolo() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        let sessions = [
+            (
+                "auto-approve-old",
+                json!({"auto_approve": false}),
+                json!({"name": "auto-approve", "overrides": {"auto_approve": true}}),
+            ),
+            (
+                "auto-approve-new",
+                json!({"bypass_tool_permissions": false}),
+                json!({
+                    "name": "auto-approve",
+                    "overrides": {
+                        "bypass_tool_permissions": true,
+                        "base_disabled": ["exit_plan_mode"]
+                    }
+                }),
+            ),
+            (
+                "default",
+                json!({"auto_approve": false}),
+                json!({"name": "default", "overrides": {}}),
+            ),
+            (
+                "accept-edits",
+                json!({"bypass_tool_permissions": false}),
+                json!({
+                    "name": "accept-edits",
+                    "overrides": {
+                        "disabled_tools": ["exit_plan_mode"],
+                        "tools": {"write_file": {"permission": "always"}}
+                    }
+                }),
+            ),
+        ];
+        for (session_id, config, agent_profile) in sessions {
+            let session_dir = sessions_dir.join(format!("session_{session_id}"));
+            fs::create_dir_all(&session_dir).unwrap();
+            fs::write(
+                session_dir.join("meta.json"),
+                json!({
+                    "session_id": session_id,
+                    "start_time": "2026-07-11T20:14:32.338420+00:00",
+                    "end_time": "2026-07-11T20:15:21.453655+00:00",
+                    "environment": {"working_directory": "/work/vibe"},
+                    "title": "Check the adapter",
+                    "config": config,
+                    "agent_profile": agent_profile
+                })
+                .to_string(),
+            )
+            .unwrap();
+            write_jsonl(
+                &session_dir.join("messages.jsonl"),
+                &[json!({"role": "user", "content": "Check the adapter"})],
+            );
+        }
+
+        let adapter = VibeAdapter { sessions_dir };
+        let scan = adapter.find_sessions_incremental(&KnownSessions::new());
+        let mut commands = scan
+            .new_or_modified
+            .iter()
+            .map(|session| adapter.resume_command(session, session.yolo))
+            .collect::<Vec<_>>();
+        commands.sort();
+
+        assert_eq!(
+            commands,
+            vec![
+                vec![
+                    "vibe",
+                    "--agent",
+                    "auto-approve",
+                    "--resume",
+                    "auto-approve-new"
+                ],
+                vec![
+                    "vibe",
+                    "--agent",
+                    "auto-approve",
+                    "--resume",
+                    "auto-approve-old"
+                ],
+                vec!["vibe", "--resume", "accept-edits"],
+                vec!["vibe", "--resume", "default"],
+            ]
+        );
     }
 
     #[test]
