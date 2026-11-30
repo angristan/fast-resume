@@ -21,7 +21,7 @@ Each adapter maps an agent-specific format into the shared `Session` model.
 | Antigravity CLI | `~/.gemini/antigravity-cli/conversations/<id>.db` or `brain/<id>/.system_generated/logs/*.jsonl` | Reads native protobuf-backed SQLite conversations with WAL support, falls back to generated transcripts, and excludes tool results |
 | Claude Code | `~/.claude/projects/<project>/*.jsonl`, title sidecars, and `sessions-index.json` | Reads user and assistant entries, prefers explicit custom titles, and skips agent subprocess files |
 | Codex | `~/.codex/sessions/**/*.jsonl` | Reads `session_meta`, `response_item`, and `event_msg` records, excludes context that Codex injects as user messages, such as AGENTS.md instructions, drops the labels around pasted images, and skips subagent sessions |
-| Copilot CLI | `~/.copilot/session-state/**/*.jsonl` | Reads session identity, user messages, assistant messages, and titles, and skips detached sessions and subagent turns |
+| Copilot CLI | `~/.copilot/session-state/**/*.jsonl` and `workspace.yaml` | Reads session identity, user messages, and assistant messages, and skips detached sessions and subagent turns. Like Copilot, it titles sessions with their `workspace.yaml` name, set by a rename or generated, or else the first prompt |
 | Copilot in VS Code | VS Code chat-session JSON, or `.jsonl` session logs since VS Code 1.109 | Replays session logs, skipping an unfinished last line, and reads request text, response values, and workspace references |
 | Crush | Per-project SQLite database | Queries sessions and messages, parses JSON message parts, and skips subagent sessions |
 | Cursor CLI | `~/.cursor/chats/*/*/store.db` | Reads session metadata and user/assistant records from Cursor's local SQLite stores |
@@ -73,7 +73,7 @@ On an incremental refresh, fast-resume:
 
 Only one process refreshes the index at a time. Concurrent `fr --list` and `fr --json` calls wait for exclusive access, reload the latest committed index, and then run their own incremental refresh. This keeps every invocation current without allowing refresh batches to interleave. Cold initialization uses the same lock, so its source scan also runs serially. A call that has to wait prints a notice on stderr; `--no-refresh` skips the refresh entirely and serves the last committed index immediately.
 
-File-backed adapters normally use modification times. Antigravity and Cursor include SQLite WAL modification times, while database-backed adapters include their relevant message and part activity; Crush also fingerprints the final indexed projection so same-second edits are detected.
+File-backed adapters normally use modification times. Copilot CLI includes `workspace.yaml`, which a rename rewrites. Antigravity and Cursor include SQLite WAL modification times, while database-backed adapters include their relevant message and part activity; Crush also fingerprints the final indexed projection so same-second edits are detected.
 
 JSONL sources distinguish three states:
 

@@ -108,9 +108,25 @@ impl CopilotCliAdapter {
                 complete = false;
                 continue;
             };
-            current_files.insert(session_id, (path.to_path_buf(), file_mtime_seconds(path)));
+            current_files.insert(session_id, (path.to_path_buf(), self.change_marker(path)));
         }
         Some((current_files, complete))
+    }
+
+    /// Copilot keeps session metadata in `<id>/workspace.yaml`, next to
+    /// `events.jsonl` or beside a legacy top-level `<id>.jsonl` log.
+    fn workspace_path(&self, path: &Path) -> PathBuf {
+        if path.parent() == Some(self.sessions_dir.as_path()) {
+            let stem = path.file_stem().unwrap_or_default();
+            self.sessions_dir.join(stem).join("workspace.yaml")
+        } else {
+            path.with_file_name("workspace.yaml")
+        }
+    }
+
+    /// A rename only rewrites `workspace.yaml`, so its mtime counts too.
+    fn change_marker(&self, path: &Path) -> f64 {
+        file_mtime_seconds(path).max(file_mtime_seconds(&self.workspace_path(path)))
     }
 
     fn session_id_from_file(&self, path: &Path) -> Option<String> {
@@ -222,15 +238,11 @@ impl CopilotCliAdapter {
             return None;
         }
 
-        let title = truncate_title(
-            if session_title.is_empty() {
-                &first_user_message
-            } else {
-                &session_title
-            },
-            100,
-            true,
-        );
+        // Copilot lists sessions by their workspace name, else the first prompt.
+        let title = workspace_name(&self.workspace_path(path))
+            .or((!session_title.is_empty()).then_some(session_title))
+            .unwrap_or(first_user_message);
+        let title = truncate_title(&title, 100, true);
         let mut session = Session::new(
             session_id,
             self.name(),
@@ -240,7 +252,7 @@ impl CopilotCliAdapter {
             messages.join("\n\n"),
             turns,
         );
-        session.mtime = file_mtime_seconds(path);
+        session.mtime = self.change_marker(path);
         Some(session)
     }
 
@@ -252,6 +264,73 @@ impl CopilotCliAdapter {
         }
         incremental_parse_jsonl(path, || self.parse_session(path))
     }
+}
+
+/// The name Copilot lists a session under: `name`, set by a rename or an
+/// automatic summary, or the `summary` field older versions wrote instead.
+fn workspace_name(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines().peekable();
+    let (mut name, mut summary) = (None, None);
+    while let Some(line) = lines.next() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let field = match key {
+            "name" => &mut name,
+            "summary" => &mut summary,
+            _ => continue,
+        };
+        // Indented lines continue a multi-line value. Only summaries copied
+        // from a multi-line first prompt span lines, so leave those to the
+        // first-prompt fallback.
+        if lines
+            .peek()
+            .is_some_and(|next| next.starts_with([' ', '\t']))
+        {
+            continue;
+        }
+        *field = yaml_scalar(value.trim())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+    }
+    name.or(summary)
+}
+
+/// Parses a single-line YAML string: plain, 'single' or "double" quoted.
+/// Returns None for anything else, so the title falls back to the prompt.
+fn yaml_scalar(value: &str) -> Option<String> {
+    if let Some(body) = value.strip_prefix('\'') {
+        let body = body.strip_suffix('\'')?;
+        return (!body.replace("''", "").contains('\'')).then(|| body.replace("''", "'"));
+    }
+    if let Some(body) = value.strip_prefix('"') {
+        let mut chars = body.strip_suffix('"')?.chars();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            out.push(match c {
+                '"' => return None,
+                '\\' => match chars.next()? {
+                    'n' => '\n',
+                    't' => '\t',
+                    'u' => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        let code = u32::from_str_radix(&hex, 16).ok();
+                        code.filter(|_| hex.len() == 4).and_then(char::from_u32)?
+                    }
+                    escaped @ ('"' | '\\' | '/') => escaped,
+                    _ => return None,
+                },
+                c => c,
+            });
+        }
+        return Some(out);
+    }
+    if value.starts_with(['|', '>', '[', '{', '&', '*', '!', '%', '@', '`']) {
+        return None;
+    }
+    let value = value.split(" #").next().unwrap_or_default().trim_end();
+    (!matches!(value, "~" | "null" | "Null" | "NULL")).then(|| value.to_string())
 }
 
 #[cfg(test)]
@@ -303,6 +382,152 @@ mod tests {
             adapter.resume_command(&sessions[0], true),
             vec!["copilot", "--yolo", "--resume", "copilot-1"]
         );
+    }
+
+    fn write_workspace_session(sessions_dir: &Path, id: &str, workspace: Option<&str>) {
+        let session_dir = sessions_dir.join(id);
+        fs::create_dir_all(&session_dir).unwrap();
+        write_jsonl(
+            &session_dir.join("events.jsonl"),
+            &[
+                json!({"type": "session.start", "data": {"sessionId": id, "context": {"cwd": "/work/copilot"}}}),
+                json!({"type": "user.message", "data": {"content": format!("Prompt for {id}")}}),
+                json!({"type": "assistant.message", "data": {"content": "Done"}}),
+            ],
+        );
+        if let Some(workspace) = workspace {
+            write_workspace(&session_dir, id, workspace);
+        }
+    }
+
+    fn write_workspace(session_dir: &Path, id: &str, name_fields: &str) {
+        fs::write(
+            session_dir.join("workspace.yaml"),
+            format!(
+                "id: {id}\ncwd: /work/copilot\ngit_root: /work/copilot\nrepository: octo/copilot\nhost_type: github\nbranch: main\nclient_name: github/cli\n{name_fields}\nsummary_count: 0\ncreated_at: 2026-01-02T10:00:00.000Z\nupdated_at: 2026-01-02T10:05:00.000Z\nremote_steerable: false\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn titles_follow_workspace_names() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("session-state");
+        let cases = [
+            (
+                "renamed",
+                Some("name: 'Review PR #788'\nuser_named: true"),
+                "Review PR #788",
+            ),
+            (
+                "auto-named",
+                Some("name: Verify Adapter\nuser_named: false"),
+                "Verify Adapter",
+            ),
+            (
+                "escaped",
+                Some(r#"name: "Fix \"login\" caf\u00e9 \\ it's done""#),
+                r#"Fix "login" café \ it's done"#,
+            ),
+            (
+                "rare-escape",
+                Some(r#"name: "Bell \a""#),
+                "Prompt for rare-escape",
+            ),
+            (
+                "legacy",
+                Some("summary: Check Boot Branch"),
+                "Check Boot Branch",
+            ),
+            (
+                "multi-line",
+                Some("name: |-\n  first line\n  second line\nuser_named: false"),
+                "Prompt for multi-line",
+            ),
+            (
+                "unterminated",
+                Some("name: 'Broken\nuser_named: true"),
+                "Prompt for unterminated",
+            ),
+            ("unnamed", Some("user_named: false"), "Prompt for unnamed"),
+            ("no-workspace", None, "Prompt for no-workspace"),
+        ];
+        for (id, workspace, _) in cases {
+            write_workspace_session(&sessions_dir, id, workspace);
+        }
+        write_jsonl(
+            &sessions_dir.join("top-level.jsonl"),
+            &[
+                json!({"type": "session.start", "data": {"sessionId": "top-level"}}),
+                json!({"type": "user.message", "data": {"content": "Prompt for top-level"}}),
+            ],
+        );
+        let top_level_dir = sessions_dir.join("top-level");
+        fs::create_dir_all(&top_level_dir).unwrap();
+        write_workspace(
+            &top_level_dir,
+            "top-level",
+            "name: Legacy Log\nuser_named: true",
+        );
+        let adapter = CopilotCliAdapter { sessions_dir };
+
+        let titles: HashMap<_, _> = adapter
+            .find_sessions()
+            .into_iter()
+            .map(|session| (session.id, session.title))
+            .collect();
+
+        assert_eq!(titles.len(), cases.len() + 1);
+        for (id, _, title) in cases {
+            assert_eq!(titles[id], title, "{id}");
+        }
+        assert_eq!(titles["top-level"], "Legacy Log");
+    }
+
+    #[test]
+    fn workspace_rename_refreshes_title() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("session-state");
+        let session_dir = sessions_dir.join("copilot-1");
+        write_workspace_session(
+            &sessions_dir,
+            "copilot-1",
+            Some("name: Review Repository\nuser_named: false"),
+        );
+        let adapter = CopilotCliAdapter { sessions_dir };
+        let indexed = adapter.find_sessions().pop().unwrap();
+        let mut known = KnownSessions::new();
+        known.insert(
+            ("copilot-cli".to_string(), indexed.id.clone()),
+            indexed.mtime,
+        );
+        assert!(
+            adapter
+                .find_sessions_incremental(&known)
+                .new_or_modified
+                .is_empty()
+        );
+
+        write_workspace(
+            &session_dir,
+            "copilot-1",
+            "name: Release Audit\nuser_named: true",
+        );
+        let renamed_at =
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(indexed.mtime + 60.0);
+        fs::File::options()
+            .write(true)
+            .open(session_dir.join("workspace.yaml"))
+            .unwrap()
+            .set_modified(renamed_at)
+            .unwrap();
+        let scan = adapter.find_sessions_incremental(&known);
+
+        assert_eq!(scan.new_or_modified.len(), 1);
+        assert_eq!(scan.new_or_modified[0].title, "Release Audit");
+        assert!(scan.new_or_modified[0].mtime > indexed.mtime);
+        assert!(scan.deleted_ids.is_empty());
     }
 
     #[test]
