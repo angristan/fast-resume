@@ -78,7 +78,11 @@ not need a separate Nix version bump. CI checks the package on Linux and macOS.
 
 `maturin` builds PyPI wheels containing the Rust binary and compatibility commands. The same wheel builds supply npm's native variants. All variants use the `fast-resume` package name with platform prerelease versions such as `2.7.0-linux-x64`. The launcher selects one through an npm alias in `optionalDependencies`; it does not download code from an install script.
 
-Release automation also builds standalone macOS and Linux archives and dispatches the Homebrew formula update. Pull-request CI builds and installs wheels for macOS ARM64/Intel and Linux ARM64/x86_64. Release and publishing jobs run after a qualifying push to `master`, or through a manual workflow run that resumes an existing release.
+Release automation also builds standalone macOS and Linux archives and dispatches the Homebrew formula update. Pull-request CI builds and installs wheels for macOS ARM64/Intel and Linux ARM64/x86_64. Pushes to `master` run CI only. Release and publishing jobs run only from a manual workflow run.
+
+### Releasing
+
+To release, run the CI workflow manually on `master` (Actions → CI → Run workflow, or `gh workflow run CI --ref master`) and leave the version empty. semantic-release then picks the next version from the Conventional Commits merged since the last tag, updates `CHANGELOG.md` and the package versions, tags the release, and the publishing jobs run. If no commit since the last tag calls for a release, the run publishes nothing.
 
 ### Resuming a partial release
 
