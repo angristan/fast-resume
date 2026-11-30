@@ -90,7 +90,7 @@ impl CrushAdapter {
     where
         F: FnMut(Session),
     {
-        let Some(projects) = crush_projects_checked(&self.projects_file) else {
+        let Some((projects, complete)) = crush_projects_checked(&self.projects_file) else {
             return failed_incremental_scan(self.name());
         };
         let mut current_ids = HashSet::new();
@@ -113,7 +113,11 @@ impl CrushAdapter {
         IncrementalScan {
             agent: self.name(),
             new_or_modified,
-            deleted_ids: deleted_ids_for_agent(known, self.name(), &current_ids),
+            deleted_ids: if complete {
+                deleted_ids_for_agent(known, self.name(), &current_ids)
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -303,28 +307,35 @@ fn crush_timestamp(value: i64) -> Option<chrono::DateTime<Local>> {
 }
 
 fn crush_projects(projects_file: &Path) -> Vec<(String, PathBuf)> {
-    crush_projects_checked(projects_file).unwrap_or_default()
+    crush_projects_checked(projects_file)
+        .map(|(projects, _)| projects)
+        .unwrap_or_default()
 }
 
-fn crush_projects_checked(projects_file: &Path) -> Option<Vec<(String, PathBuf)>> {
-    if !projects_file.exists() {
-        return Some(Vec::new());
+/// Returns the projects whose database exists, plus a completeness flag that
+/// is false when a project's database could not be checked.
+fn crush_projects_checked(projects_file: &Path) -> Option<(Vec<(String, PathBuf)>, bool)> {
+    if !projects_file.try_exists().ok()? {
+        return Some((Vec::new(), true));
     }
     let data = serde_json::from_slice::<Value>(&fs::read(projects_file).ok()?).ok()?;
     let mut projects = Vec::new();
+    let mut complete = true;
     if let Some(items) = data.get("projects").and_then(Value::as_array) {
         for project in items {
             let project_path = string_at(project, &["path"]);
             let data_dir = string_at(project, &["data_dir"]);
             if !data_dir.is_empty() {
                 let db = PathBuf::from(data_dir).join("crush.db");
-                if db.exists() {
-                    projects.push((project_path, db));
+                match db.try_exists() {
+                    Ok(true) => projects.push((project_path, db)),
+                    Ok(false) => {}
+                    Err(_) => complete = false,
                 }
             }
         }
     }
-    Some(projects)
+    Some((projects, complete))
 }
 
 fn crush_parts_text(parts_json: &str) -> Option<String> {
@@ -766,5 +777,144 @@ mod tests {
 
         assert!(unchanged_scan.new_or_modified.is_empty());
         assert!(unchanged_scan.deleted_ids.is_empty());
+    }
+
+    fn write_crush_project(project_dir: &Path, session_id: &str, prompt: &str) -> PathBuf {
+        let data_dir = project_dir.join(".crush");
+        fs::create_dir_all(&data_dir).unwrap();
+        let conn = Connection::open(data_dir.join("crush.db")).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                parent_session_id TEXT,
+                title TEXT,
+                message_count INTEGER,
+                updated_at INTEGER,
+                created_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                session_id TEXT,
+                role TEXT,
+                parts TEXT,
+                created_at INTEGER,
+                updated_at INTEGER
+            );
+            "#,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, message_count, updated_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (session_id, "", 1_i64, 1_720_000_000_i64, 1_720_000_000_i64),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (session_id, role, parts, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                session_id,
+                "user",
+                json!([{"type": "text", "data": {"text": prompt}}]).to_string(),
+                1_720_000_000_i64,
+                1_720_000_000_i64,
+            ),
+        )
+        .unwrap();
+        data_dir
+    }
+
+    #[cfg(unix)]
+    struct LockedDir(PathBuf);
+
+    #[cfg(unix)]
+    impl LockedDir {
+        /// Returns None when permissions are not enforced, for example as root.
+        fn lock(path: &Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            let locked = Self(path.to_path_buf());
+            fs::read_dir(path).is_err().then_some(locked)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for LockedDir {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incremental_unreadable_project_keeps_known_sessions() {
+        let temp = tempdir().unwrap();
+        let projects_file = temp.path().join("crush/projects.json");
+        fs::create_dir_all(projects_file.parent().unwrap()).unwrap();
+        let locked_project = temp.path().join("locked");
+        let open_project = temp.path().join("open");
+        let locked_data_dir = write_crush_project(&locked_project, "crush-locked", "Locked prompt");
+        let open_data_dir = write_crush_project(&open_project, "crush-open", "Open prompt");
+        fs::write(
+            &projects_file,
+            json!({
+                "projects": [
+                    {"path": locked_project, "data_dir": locked_data_dir},
+                    {"path": open_project, "data_dir": open_data_dir}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter = CrushAdapter { projects_file };
+        let mut known = KnownSessions::new();
+        for session in adapter.find_sessions() {
+            known.insert(("crush".to_string(), session.id), session.mtime);
+        }
+        assert_eq!(known.len(), 2);
+        known.insert(("crush".to_string(), "crush-gone".to_string()), 1.0);
+        write_crush_project(&open_project, "crush-new", "New prompt");
+        let Some(lock) = LockedDir::lock(&locked_data_dir) else {
+            return;
+        };
+
+        let locked_scan = adapter.find_sessions_incremental(&known);
+
+        drop(lock);
+        assert_eq!(locked_scan.new_or_modified.len(), 1);
+        assert_eq!(locked_scan.new_or_modified[0].id, "crush-new");
+        assert!(locked_scan.deleted_ids.is_empty());
+
+        let recovered_scan = adapter.find_sessions_incremental(&known);
+
+        assert_eq!(recovered_scan.new_or_modified.len(), 1);
+        assert_eq!(recovered_scan.deleted_ids, ["crush-gone"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incremental_unreadable_projects_dir_keeps_known_sessions() {
+        let temp = tempdir().unwrap();
+        let crush_dir = temp.path().join("crush");
+        let projects_file = crush_dir.join("projects.json");
+        fs::create_dir_all(&crush_dir).unwrap();
+        let project = temp.path().join("project");
+        let data_dir = write_crush_project(&project, "crush-1", "Prompt");
+        fs::write(
+            &projects_file,
+            json!({"projects": [{"path": project, "data_dir": data_dir}]}).to_string(),
+        )
+        .unwrap();
+        let adapter = CrushAdapter { projects_file };
+        let mut known = KnownSessions::new();
+        known.insert(("crush".to_string(), "crush-1".to_string()), 1.0);
+        let Some(lock) = LockedDir::lock(&crush_dir) else {
+            return;
+        };
+
+        let scan = adapter.find_sessions_incremental(&known);
+
+        drop(lock);
+        assert!(scan.new_or_modified.is_empty());
+        assert!(scan.deleted_ids.is_empty());
     }
 }
