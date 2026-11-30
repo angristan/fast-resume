@@ -101,11 +101,12 @@ impl CodexAdapter {
                 }
                 "turn_context" => {
                     let approval = string_at(payload, &["approval_policy"]);
-                    let sandbox_mode = payload
-                        .pointer("/sandbox_policy/mode")
+                    let sandbox = payload
+                        .get("sandbox_policy")
+                        .and_then(|policy| policy.get("type").or_else(|| policy.get("mode")))
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    if approval == "never" || sandbox_mode == "danger-full-access" {
+                    if approval == "never" && sandbox == "danger-full-access" {
                         yolo = true;
                     }
                 }
@@ -432,8 +433,12 @@ mod tests {
                 json!({
                     "type": "turn_context",
                     "payload": {
+                        "cwd": "/work/zeno",
                         "approval_policy": "never",
-                        "sandbox_policy": {"mode": "danger-full-access"}
+                        "sandbox_policy": {"type": "danger-full-access"},
+                        "model": "gpt-5.5",
+                        "effort": "high",
+                        "summary": "auto"
                     }
                 }),
                 json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Original prompt"}}),
@@ -470,6 +475,73 @@ mod tests {
                 "abc123"
             ]
         );
+    }
+
+    #[test]
+    fn yolo_requires_never_approval_and_danger_full_access() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        let day_dir = sessions_dir.join("2026/06/21");
+        fs::create_dir_all(&day_dir).unwrap();
+        let workspace_write = json!({
+            "type": "workspace-write",
+            "network_access": false,
+            "exclude_tmpdir_env_var": false,
+            "exclude_slash_tmp": false
+        });
+        let cases = [
+            ("full", "never", json!({"type": "danger-full-access"}), true),
+            (
+                "legacy",
+                "never",
+                json!({"mode": "danger-full-access"}),
+                true,
+            ),
+            ("exec", "never", json!({"type": "read-only"}), false),
+            ("workspace", "never", workspace_write.clone(), false),
+            (
+                "prompted",
+                "on-request",
+                json!({"type": "danger-full-access"}),
+                false,
+            ),
+            ("default", "on-request", workspace_write, false),
+        ];
+        for (id, approval, sandbox, _) in &cases {
+            write_jsonl(
+                &day_dir.join(format!("rollout-2026-06-21T10-00-00-{id}.jsonl")),
+                &[
+                    json!({"type": "session_meta", "payload": {"id": id, "cwd": "/work/app"}}),
+                    json!({
+                        "type": "turn_context",
+                        "payload": {
+                            "cwd": "/work/app",
+                            "approval_policy": approval,
+                            "sandbox_policy": sandbox,
+                            "model": "gpt-5.5",
+                            "effort": "high",
+                            "summary": "auto"
+                        }
+                    }),
+                    json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Prompt"}}),
+                ],
+            );
+        }
+
+        let adapter = CodexAdapter::new(sessions_dir, temp.path().join("session_index.jsonl"));
+        let yolo: HashMap<_, _> = adapter
+            .find_sessions()
+            .into_iter()
+            .map(|session| (session.id, session.yolo))
+            .collect();
+
+        for (id, approval, sandbox, expected) in cases {
+            assert_eq!(
+                yolo.get(id),
+                Some(&expected),
+                "{approval} with {sandbox} should have yolo={expected}"
+            );
+        }
     }
 
     #[test]
