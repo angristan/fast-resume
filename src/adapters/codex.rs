@@ -115,7 +115,11 @@ impl CodexAdapter {
                     if role == "user" || role == "assistant" {
                         let role_prefix = if role == "user" { "» " } else { "  " };
                         if let Some(content) = payload.get("content") {
-                            let texts = content_texts(content);
+                            let texts = if role == "user" {
+                                user_message_texts(content)
+                            } else {
+                                content_texts(content)
+                            };
                             if role == "user"
                                 && texts.iter().any(|text| is_injected_user_text(text))
                             {
@@ -373,6 +377,42 @@ fn is_injected_user_text(text: &str) -> bool {
             .strip_prefix("<external_")
             .and_then(|rest| rest.split_once('>'))
             .is_some_and(|(key, rest)| rest.ends_with(&format!("</external_{key}>")))
+}
+
+/// Texts of a user message without the labels that Codex wraps around a
+/// pasted image, as in Codex's `user_input_parts`. A message that only holds a
+/// labeled image reads as `[Image]`, like Codex's thread preview.
+fn user_message_texts(content: &Value) -> Vec<String> {
+    let Some(parts) = content.as_array() else {
+        return content_texts(content);
+    };
+    let is_image = |index: Option<usize>| {
+        index
+            .and_then(|index| parts.get(index))
+            .is_some_and(|part| string_at(part, &["type"]) == "input_image")
+    };
+    let mut has_labeled_image = false;
+    let unlabeled = parts
+        .iter()
+        .enumerate()
+        .filter(|(index, part)| {
+            if string_at(part, &["type"]) != "input_text" {
+                return true;
+            }
+            let text = string_at(part, &["text"]);
+            let opens_image = is_image(index.checked_add(1))
+                && (text == "<image>" || (text.starts_with("<image name=") && text.ends_with('>')));
+            let closes_image = is_image(index.checked_sub(1)) && text == "</image>";
+            has_labeled_image |= opens_image || closes_image;
+            !opens_image && !closes_image
+        })
+        .map(|(_, part)| part.clone())
+        .collect();
+    let texts = content_texts(&Value::Array(unlabeled));
+    if has_labeled_image && texts.iter().all(|text| text.trim().is_empty()) {
+        return vec!["[Image]".to_string()];
+    }
+    texts
 }
 
 #[cfg(test)]
@@ -780,6 +820,93 @@ mod tests {
         let mut deleted = scan.deleted_ids;
         deleted.sort();
         assert_eq!(deleted, ["legacy", "review"]);
+    }
+
+    fn user_parts(parts: Vec<Value>) -> Value {
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": parts}})
+    }
+
+    fn text_part(text: &str) -> Value {
+        json!({"type": "input_text", "text": text})
+    }
+
+    fn image_part() -> Value {
+        json!({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high"})
+    }
+
+    const IMAGE_LABEL: &str = r#"<image name=[Image #1] path="/tmp/codex-clipboard-a1b2.png">"#;
+
+    #[test]
+    fn strips_pasted_image_labels_from_user_messages() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        fs::create_dir_all(sessions_dir.join("2026/07/12")).unwrap();
+        write_jsonl(
+            &sessions_dir.join("2026/07/12/rollout-2026-07-12T10-00-00-pasted.jsonl"),
+            &[
+                json!({"type": "session_meta", "payload": {"id": "pasted", "cwd": "/work/app", "cli_version": "0.144.1", "source": "cli"}}),
+                user_item(&[AGENTS_MD, ENVIRONMENT]),
+                user_parts(vec![
+                    text_part(IMAGE_LABEL),
+                    image_part(),
+                    text_part("</image>"),
+                    text_part("[Image #1] why is the chart empty?"),
+                ]),
+                assistant_item("The query filters out every row."),
+                user_parts(vec![
+                    text_part("is this one better?\n"),
+                    text_part("<image>"),
+                    image_part(),
+                    text_part("</image>"),
+                ]),
+                user_item(&["<image>"]),
+            ],
+        );
+
+        let adapter = CodexAdapter::new(sessions_dir, temp.path().join("session_index.jsonl"));
+        let sessions = adapter.find_sessions();
+
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.title, "[Image #1] why is the chart empty?");
+        assert_eq!(session.message_count, 3);
+        assert!(session.content.contains("» is this one better?"));
+        assert!(session.content.contains("» <image>"));
+        for label in ["<image name=", "codex-clipboard-a1b2.png", "</image>"] {
+            assert!(!session.content.contains(label), "indexed {label}");
+        }
+    }
+
+    #[test]
+    fn titles_image_only_user_messages_as_image() {
+        let temp = tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        fs::create_dir_all(sessions_dir.join("2026/05/01")).unwrap();
+        write_jsonl(
+            &sessions_dir.join("2026/05/01/rollout-2026-05-01T10-00-00-image-only.jsonl"),
+            &[
+                json!({"type": "session_meta", "payload": {"id": "image-only", "cwd": "/work/app", "cli_version": "0.128.0", "source": "vscode"}}),
+                user_parts(vec![
+                    text_part("\n"),
+                    text_part("<image>"),
+                    image_part(),
+                    text_part("</image>"),
+                ]),
+                user_parts(vec![
+                    text_part(IMAGE_LABEL),
+                    image_part(),
+                    text_part("</image>"),
+                ]),
+                user_item(&["what changed between them?"]),
+            ],
+        );
+
+        let adapter = CodexAdapter::new(sessions_dir, temp.path().join("session_index.jsonl"));
+        let sessions = adapter.find_sessions();
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "[Image]");
+        assert_eq!(sessions[0].message_count, 3);
     }
 
     #[test]
