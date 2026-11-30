@@ -19,7 +19,7 @@ Each adapter maps an agent-specific format into the shared `Session` model.
 | Agent | Format | Parsing strategy |
 | --- | --- | --- |
 | Antigravity CLI | `~/.gemini/antigravity-cli/conversations/<id>.db` or `brain/<id>/.system_generated/logs/*.jsonl` | Reads native protobuf-backed SQLite conversations with WAL support, falls back to generated transcripts, and excludes tool results |
-| Claude Code | `~/.claude/projects/<project>/*.jsonl`, title sidecars, and `sessions-index.json` | Reads user and assistant entries, prefers explicit custom titles, and skips agent subprocess files |
+| Claude Code | `~/.claude/projects/<project>/*.jsonl`, title sidecars, and `sessions-index.json` | Reads user and assistant entries, excludes injected skill text and background-task notifications, prefers explicit custom titles, and skips agent subprocess files |
 | Codex | `~/.codex/sessions/**/*.jsonl` | Reads `session_meta`, `response_item`, and `event_msg` records, excludes context that Codex injects as user messages, such as AGENTS.md instructions, drops the labels around pasted images, and skips subagent sessions |
 | Copilot CLI | `~/.copilot/session-state/**/*.jsonl` and `workspace.yaml` | Reads session identity, user messages, and assistant messages, and skips detached sessions and subagent turns. Like Copilot, it titles sessions with their `workspace.yaml` name, set by a rename or generated, or else the first prompt |
 | Copilot in VS Code | VS Code chat-session JSON, or `.jsonl` session logs since VS Code 1.109 | Replays session logs, skipping an unfinished last line, and reads request text, response values, and workspace references |
