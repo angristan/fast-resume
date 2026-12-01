@@ -28,8 +28,10 @@ fast-resume is in Nixpkgs (NixOS 26.11 and unstable):
 
 ```bash
 nix run nixpkgs#fast-resume
-nix profile install nixpkgs#fast-resume
+nix profile add nixpkgs#fast-resume
 ```
+
+Nix versions before 2.30 use `nix profile install` instead of `nix profile add`.
 
 On NixOS, add `pkgs.fast-resume` to `environment.systemPackages`.
 
@@ -43,7 +45,7 @@ nix run github:angristan/fast-resume
 Install it into a user profile:
 
 ```bash
-nix profile install github:angristan/fast-resume
+nix profile add github:angristan/fast-resume
 ```
 
 For a declarative NixOS configuration, add fast-resume as a flake input:

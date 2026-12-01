@@ -35,7 +35,7 @@ brew install fast-resume
 Nix users can install it from Nixpkgs:
 
 ```bash
-nix profile install nixpkgs#fast-resume
+nix profile add nixpkgs#fast-resume
 ```
 
 You can also install with npm or a binary wheel with `uv`:
