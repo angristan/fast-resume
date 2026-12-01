@@ -414,7 +414,7 @@ fn resolve_compression_lineages(rows: Vec<SessionRow>) -> Vec<ResolvedSession> {
         if parent_id != row.id
             && by_id
                 .get(parent_id)
-                .is_some_and(|parent| parent.end_reason == "compression")
+                .is_some_and(|parent| is_compression_edge(row, parent))
         {
             parent_of.insert(row.id.clone(), parent_id.to_string());
             superseded.insert(parent_id.to_string());
@@ -456,6 +456,16 @@ fn resolve_compression_lineages(rows: Vec<SessionRow>) -> Vec<ResolvedSession> {
         }
     }
     resolved
+}
+
+/// Matches Hermes's `_is_compression_edge`: the child must start after the
+/// parent ended with `compression`.
+fn is_compression_edge(child: &SessionRow, parent: &SessionRow) -> bool {
+    parent.end_reason == "compression"
+        && matches!(
+            (child.started_at, parent.ended_at),
+            (Some(started_at), Some(ended_at)) if started_at >= ended_at
+        )
 }
 
 fn take_lineage_messages(
@@ -1081,11 +1091,12 @@ Focus on the token refresh path
 
         conn.execute_batch(
             r#"
-            INSERT INTO sessions (id, source, parent_session_id, end_reason, model_config, started_at, last_activity_at, title, cwd)
+            INSERT INTO sessions (id, source, parent_session_id, end_reason, model_config, started_at, ended_at, last_activity_at, title, cwd)
             VALUES
-                ('root-1', 'local', NULL, 'compression', NULL, 1784109600.0, 1784109650.0, 'Long migration thread', '/work/app'),
-                ('tip-2', 'local', 'root-1', 'cli_close', NULL, 1784109651.0, 1784109700.0, NULL, '/work/app'),
-                ('branch-3', 'local', 'root-1', 'cli_close', '{"_branched_from":"root-1"}', 1784109660.0, 1784109710.0, 'Alternative approach', '/work/app');
+                ('root-1', 'local', NULL, 'compression', NULL, 1784109600.0, 1784109650.0, 1784109650.0, 'Long migration thread', '/work/app'),
+                ('tip-2', 'local', 'root-1', 'cli_close', NULL, 1784109651.0, NULL, 1784109700.0, NULL, '/work/app'),
+                ('branch-3', 'local', 'root-1', 'cli_close', '{"_branched_from":"root-1"}', 1784109660.0, NULL, 1784109710.0, 'Alternative approach', '/work/app'),
+                ('early-4', 'local', 'root-1', 'cli_close', NULL, 1784109620.0, NULL, 1784109630.0, 'Started before compression', '/work/app');
 
             INSERT INTO messages (session_id, role, content, timestamp, message_uid)
             VALUES
@@ -1093,7 +1104,8 @@ Focus on the token refresh path
                 ('root-1', 'assistant', 'Original reply', 1784109602.0, 'uid-2'),
                 ('tip-2', 'assistant', 'Original reply', 1784109602.0, 'uid-2'),
                 ('tip-2', 'user', 'Post-compression follow-up', 1784109660.0, 'uid-3'),
-                ('branch-3', 'user', 'Try SQLite instead', 1784109661.0, 'uid-b1');
+                ('branch-3', 'user', 'Try SQLite instead', 1784109661.0, 'uid-b1'),
+                ('early-4', 'user', 'Unrelated child prompt', 1784109621.0, 'uid-e1');
             "#,
         )
         .unwrap();
@@ -1102,13 +1114,19 @@ Focus on the token refresh path
         let mut sessions = adapter.find_sessions();
         sessions.sort_by(|a, b| a.id.cmp(&b.id));
 
-        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions.len(), 3);
         assert_eq!(sessions[0].id, "branch-3");
         assert_eq!(sessions[0].title, "Alternative approach");
 
+        // A child that started before the parent compressed is not a
+        // continuation, so it keeps its own title and history.
+        assert_eq!(sessions[1].id, "early-4");
+        assert_eq!(sessions[1].title, "Started before compression");
+        assert_eq!(sessions[1].content, "» Unrelated child prompt");
+
         // Compression root is projected onto the resumable live tip with
         // inherited title and deduplicated combined history.
-        let tip = &sessions[1];
+        let tip = &sessions[2];
         assert_eq!(tip.id, "tip-2");
         assert_eq!(tip.title, "Long migration thread");
         assert_eq!(tip.message_count, 3);
