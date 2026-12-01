@@ -721,6 +721,7 @@ fn draw_preview(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(block, area);
 
     let Some(session) = state.selected_session() else {
+        state.set_preview_scroll_limit(0);
         frame.render_widget(
             Paragraph::new("No session selected").style(Style::new().fg(state.theme.muted)),
             inner,
@@ -781,10 +782,14 @@ fn draw_preview(frame: &mut Frame, area: Rect, state: &AppState) {
 
     lines.extend(state.preview_lines(session).into_iter().take(220));
 
+    let paragraph = Paragraph::new(Text::from(lines)).wrap(Wrap { trim: false });
+    let overflow = paragraph
+        .line_count(body_area.width)
+        .saturating_sub(body_area.height.into());
+    let limit = u16::try_from(overflow).unwrap_or(u16::MAX);
+    state.set_preview_scroll_limit(limit);
     frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .wrap(Wrap { trim: false })
-            .scroll((state.preview_scroll, 0)),
+        paragraph.scroll((state.preview_scroll.min(limit), 0)),
         body_area,
     );
 }

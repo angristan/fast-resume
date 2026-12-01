@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use crate::config::{AGENT_ORDER, is_agent};
@@ -74,6 +74,7 @@ pub(super) struct AppState {
     pub(super) cursor: usize,
     pub(super) selected: usize,
     pub(super) preview_scroll: u16,
+    preview_scroll_limit: Cell<u16>,
     pub(super) agent_filter: Option<String>,
     pub(super) directory_filter: Option<String>,
     pub(super) yolo: bool,
@@ -134,6 +135,7 @@ impl AppState {
             query,
             selected: 0,
             preview_scroll: 0,
+            preview_scroll_limit: Cell::new(u16::MAX),
             agent_filter,
             directory_filter,
             yolo,
@@ -314,14 +316,24 @@ impl AppState {
         self.preview_scroll = 0;
     }
 
+    /// Scrolls the preview, stopping where its last line reaches the bottom
+    /// of the pane in the last drawn frame.
     pub(super) fn scroll_preview(&mut self, delta: isize) {
-        if delta < 0 {
-            self.preview_scroll = self
-                .preview_scroll
-                .saturating_sub(delta.unsigned_abs() as u16);
+        let limit = self.preview_scroll_limit.get();
+        let current = self.preview_scroll.min(limit);
+        let lines = delta.unsigned_abs() as u16;
+        let next = if delta < 0 {
+            current.saturating_sub(lines)
         } else {
-            self.preview_scroll = self.preview_scroll.saturating_add(delta as u16);
-        }
+            current.saturating_add(lines)
+        };
+        self.preview_scroll = next.min(limit);
+    }
+
+    /// Drawing sets the limit because it depends on how lines wrap in the
+    /// pane.
+    pub(super) fn set_preview_scroll_limit(&self, limit: u16) {
+        self.preview_scroll_limit.set(limit);
     }
 
     pub(super) fn active_agent_filter(&self) -> Option<String> {

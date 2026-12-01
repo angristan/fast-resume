@@ -773,6 +773,37 @@ mod tests {
     }
 
     #[test]
+    fn preview_scroll_stops_at_the_last_line() {
+        let mut long = session("long");
+        long.content = (1..=40)
+            .map(|n| format!("» line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let mut state = test_state(vec![long]);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        let screen = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+            let buffer = terminal.backend().buffer();
+            buffer
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+
+        for _ in 0..100 {
+            state.scroll_preview(3);
+        }
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        assert!(screen(&terminal).contains("line 40"));
+
+        let bottom = state.preview_scroll;
+        state.scroll_preview(-3);
+        assert_eq!(state.preview_scroll, bottom - 3);
+    }
+
+    #[test]
     fn mouse_wheel_outside_main_area_is_ignored() {
         let mut state = test_state(vec![session("a")]);
 
