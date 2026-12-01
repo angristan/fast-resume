@@ -143,6 +143,10 @@ fn run_loop(
             }
         }
 
+        if state.expire_status(Instant::now()) {
+            needs_draw = true;
+        }
+
         if needs_draw {
             terminal.draw(|frame| draw(frame, state))?;
             needs_draw = false;
@@ -350,7 +354,7 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use chrono::{Duration as ChronoDuration, Local};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -362,7 +366,7 @@ mod tests {
     use crate::search::SearchEngine;
 
     use super::input::handle_key;
-    use super::state::{AppState, SearchRequest};
+    use super::state::{AppState, NOTICE_DURATION, PENDING_SEARCH_STATUS, SearchRequest};
     use super::theme::Theme;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -1058,6 +1062,38 @@ mod tests {
         ));
         assert_eq!(state.selected, 0);
         assert_eq!(state.selected_session().unwrap().id, "b");
+    }
+
+    #[test]
+    fn action_notices_clear_after_their_duration() {
+        let mut state = test_state(vec![session_for_agent(
+            "a",
+            "unknown-agent",
+            "/tmp/fast-resume",
+        )]);
+
+        handle_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        assert_eq!(
+            state.status,
+            "No resume command available for selected session"
+        );
+        assert!(!state.expire_status(Instant::now()));
+
+        assert!(state.expire_status(Instant::now() + NOTICE_DURATION));
+        assert!(state.status.is_empty());
+    }
+
+    #[test]
+    fn notice_timeout_keeps_a_later_pending_search_status() {
+        let mut state = test_state(vec![session("a")]);
+        state.show_notice("copied: codex resume abc");
+
+        handle_key(&mut state, key(KeyCode::Char('z'), KeyModifiers::NONE)).unwrap();
+        state.take_search_request().unwrap();
+        handle_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+
+        assert!(!state.expire_status(Instant::now() + NOTICE_DURATION));
+        assert_eq!(state.status, PENDING_SEARCH_STATUS);
     }
 
     #[test]

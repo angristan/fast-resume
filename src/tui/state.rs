@@ -14,6 +14,7 @@ use super::theme::Theme;
 const DATE_SUGGESTIONS: [&str; 4] = ["today", "yesterday", "week", "month"];
 
 pub(super) const PENDING_SEARCH_STATUS: &str = "searching; press again when results update";
+pub(super) const NOTICE_DURATION: Duration = Duration::from_secs(5);
 
 pub(super) enum ScanMessage {
     Progress {
@@ -78,6 +79,7 @@ pub(super) struct AppState {
     pub(super) yolo: bool,
     pub(super) scanning: bool,
     pub(super) status: String,
+    status_expires_at: Option<Instant>,
     pub(super) refresh_status: String,
     pub(super) last_search_ms: f64,
     pub(super) show_preview: bool,
@@ -137,6 +139,7 @@ impl AppState {
             yolo,
             scanning: true,
             status: String::new(),
+            status_expires_at: None,
             refresh_status: "refreshing session stores".to_string(),
             last_search_ms: 0.0,
             show_preview: true,
@@ -245,7 +248,32 @@ impl AppState {
         }
         self.applied_search_generation = generation;
         self.search_preserve_selection = None;
-        self.status = format!("search failed: {error}");
+        self.set_status(format!("search failed: {error}"));
+        true
+    }
+
+    /// Shows a status that stays until something replaces or clears it.
+    pub(super) fn set_status(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.status_expires_at = None;
+    }
+
+    /// Shows action feedback that clears itself after `NOTICE_DURATION`.
+    pub(super) fn show_notice(&mut self, message: impl Into<String>) {
+        self.status = message.into();
+        self.status_expires_at = Some(Instant::now() + NOTICE_DURATION);
+    }
+
+    /// Clears an expired notice and reports whether the footer changed.
+    pub(super) fn expire_status(&mut self, now: Instant) -> bool {
+        if self
+            .status_expires_at
+            .is_none_or(|expires_at| now < expires_at)
+        {
+            return false;
+        }
+        self.status.clear();
+        self.status_expires_at = None;
         true
     }
 

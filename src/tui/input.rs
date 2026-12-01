@@ -89,7 +89,7 @@ pub(super) fn handle_key(state: &mut AppState, key: KeyEvent) -> Result<Option<T
 
 fn begin_action(state: &mut AppState, action: PendingAction) -> Result<Option<TuiExit>> {
     if state.search_pending() {
-        state.status = PENDING_SEARCH_STATUS.to_string();
+        state.set_status(PENDING_SEARCH_STATUS);
         return Ok(None);
     }
     let Some(session) = state.selected_session().cloned() else {
@@ -161,7 +161,7 @@ fn finish_action(
     session: crate::model::Session,
 ) -> Result<Option<TuiExit>> {
     let Some(adapter) = adapter_for(&session.agent) else {
-        state.status = "No resume command available for selected session".to_string();
+        state.show_notice("No resume command available for selected session");
         return Ok(None);
     };
     let command = adapter.resume_command(&session, yolo);
@@ -184,11 +184,11 @@ fn finish_action(
                 .and_then(|mut clipboard| clipboard.set_text(full.clone()))
                 .is_ok()
                 || execute!(io::stdout(), CopyToClipboard::to_clipboard_from(&full)).is_ok();
-            state.status = if copied {
+            state.show_notice(if copied {
                 format!("copied: {full}")
             } else {
                 format!("clipboard unavailable: {full}")
-            };
+            });
             Ok(None)
         }
     }
