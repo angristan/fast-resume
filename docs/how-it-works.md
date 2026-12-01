@@ -27,6 +27,7 @@ Each adapter maps an agent-specific format into the shared `Session` model.
 | Cursor CLI | `~/.cursor/chats/*/*/store.db` | Reads session metadata and user/assistant records from Cursor's local SQLite stores |
 | fx | `~/.fx/sessions/<id>/{session.json,events.jsonl}` | Reads session metadata and the event log, indexes user, steering, and assistant text, excludes tool calls, tool results, and compaction summaries, and skips subagent sessions. The experimental `--sessions-v2` store under `~/.fx/sessions/v2/` is not read yet |
 | Grok Build | `$GROK_HOME/sessions/<workspace>/<id>/{summary.json,updates.jsonl}` | Reads session metadata, combines streamed ACP message chunks, applies rewind markers, and skips sessions Grok hides, such as subagent sessions |
+| Hermes | `$HERMES_HOME/state.db` | Reads `sessions` and `messages` from SQLite with WAL support, collapses compression lineages onto their live tip, indexes active and compaction-archived user, steering, and assistant text, excludes tool output, rewound rows, compaction summaries, and internal notifications, keeps archived human threads resumable, and skips subagent, automated (`cron`, `webhook`, `push`, `kanban`, `tool`, `oneshot`), and hidden sessions |
 | Kimi Code | `$KIMI_CODE_HOME/session_index.jsonl`, session `state.json`, and `agents/main/wire.jsonl` | Reads working directories, session metadata, user messages, and streamed assistant text |
 | OpenCode | `~/.local/share/opencode/opencode.db` or legacy split JSON | Reads OpenCode 2 `session_v2` and `session_message` rows, or joins OpenCode 1 sessions, messages, and text parts. While OpenCode 2 is still copying 1.x history, it also reads the 1.x sessions not copied yet. Indexes user prompts and assistant text only, and skips subagent sessions |
 | Pi | `~/.pi/agent/sessions/<workspace>/*.jsonl`, or a custom session directory | Reads session headers, user and assistant messages, names, visible custom messages, and summaries. Like Pi, it skips sessions nested deeper, such as subagent sessions from extensions |
@@ -41,6 +42,7 @@ Session discovery follows the environment inherited by `fr`:
 | Copilot CLI | `COPILOT_HOME` | `~/.copilot` |
 | fx | `FX_HOME` (absolute path) | `~/.fx` |
 | Grok | `GROK_HOME` | `~/.grok` |
+| Hermes | `HERMES_HOME` | `~/.hermes` |
 | Kimi Code | `KIMI_CODE_HOME` | `~/.kimi-code` |
 | OpenCode | `XDG_DATA_HOME` + `/opencode` | `~/.local/share/opencode` |
 | Crush | `CRUSH_GLOBAL_DATA`, then `XDG_DATA_HOME` + `/crush` | `~/.local/share/crush` |
@@ -49,6 +51,8 @@ Session discovery follows the environment inherited by `fr`:
 Empty overrides use the default. `XDG_DATA_HOME` must be absolute; relative values are ignored. These variables select one store per agent, not multiple named profiles. Resuming directly from the TUI inherits the same environment. A copied resume command needs that environment in the destination shell too.
 
 Pi discovery respects `PI_CODING_AGENT_SESSION_DIR`, `PI_CODING_AGENT_DIR`, and the global `settings.json` `sessionDir`. Project-local `sessionDir` overrides outside that configured store cannot be discovered automatically.
+
+Hermes reads `state.db` from `HERMES_HOME`. To read a non-default Hermes profile, set `HERMES_HOME` to `~/.hermes/profiles/<name>`.
 
 The normalized model contains:
 
@@ -89,7 +93,7 @@ On an incremental refresh, fast-resume:
 
 Only one process refreshes the index at a time. Concurrent `fr --list` and `fr --json` calls wait for exclusive access, reload the latest committed index, and then run their own incremental refresh. This keeps every invocation current without allowing refresh batches to interleave. Cold initialization uses the same lock, so its source scan also runs serially. A call that has to wait prints a notice on stderr; `--no-refresh` skips the refresh entirely and serves the last committed index immediately.
 
-File-backed adapters normally use modification times. Copilot CLI includes `workspace.yaml`, which a rename rewrites. Antigravity and Cursor include SQLite WAL modification times, while database-backed adapters include their relevant message and part activity; Crush also fingerprints the final indexed projection so same-second edits are detected.
+File-backed adapters normally use modification times. Copilot CLI includes `workspace.yaml`, which a rename rewrites. Antigravity and Cursor include SQLite WAL modification times, while database-backed adapters include their relevant message and part activity; Crush also fingerprints the final indexed projection so same-second edits are detected. Hermes fingerprints session metadata and message activity into its refresh marker, so same-second edits and renames are detected.
 
 JSONL sources distinguish three states:
 
@@ -148,6 +152,7 @@ Each adapter returns the command needed to continue its session:
 | Cursor CLI | `agent --resume <id>` | `agent --yolo --resume <id>` |
 | fx | `fx resume --id <id>` | No change |
 | Grok Build | `grok --resume <id>` | `grok --always-approve --resume <id>` |
+| Hermes | `hermes --resume <id>` | `hermes --yolo --resume <id>` |
 | Kimi Code | `kimi --session <id>` | `kimi --yolo --session <id>` |
 | OpenCode | `opencode <directory> --session <id>` | No change |
 | Pi | `pi --session <id>` | No change |

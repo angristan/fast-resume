@@ -537,6 +537,119 @@ fn lists_and_filters_fx_sessions() {
     );
 }
 
+fn write_hermes_session(home: &Path, id: &str, directory: &str, title: &str, prompt: &str) {
+    let hermes_dir = home.join(".hermes");
+    fs::create_dir_all(&hermes_dir).unwrap();
+    let conn = rusqlite::Connection::open(hermes_dir.join("state.db")).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            model_config TEXT,
+            started_at REAL NOT NULL,
+            last_activity_at REAL,
+            title TEXT,
+            cwd TEXT,
+            hidden INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT,
+            timestamp REAL NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            compacted INTEGER NOT NULL DEFAULT 0,
+            display_kind TEXT,
+            _compressed_summary INTEGER NOT NULL DEFAULT 0
+        );
+        "#,
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sessions (id, source, started_at, last_activity_at, title, cwd)
+         VALUES (?1, 'local', 1784110800.0, 1784110860.0, ?2, ?3)",
+        rusqlite::params![id, title, directory],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp)
+         VALUES (?1, 'user', ?2, 1784110801.0)",
+        rusqlite::params![id, prompt],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp)
+         VALUES (?1, 'assistant', 'Hermes SQLite reply', 1784110805.0)",
+        rusqlite::params![id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn lists_and_filters_hermes_sessions() {
+    let temp = TempDir::new().unwrap();
+    write_hermes_session(
+        temp.path(),
+        "20260715_120000_abc123",
+        "/repo/hermes",
+        "Hermes binary coverage",
+        "Check Hermes indexing",
+    );
+    write_pi_session(temp.path(), "pi123", "/repo/pi", "Pi neighbour session");
+
+    let (stdout, stderr) = assert_success(run_fr(temp.path(), &["--list", "agent:hermes"]));
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("Hermes binary coverage"));
+    assert!(!stdout.contains("Pi neighbour session"));
+    assert!(stdout.contains("Showing 1 of 1 sessions"));
+
+    let (stdout, _) = assert_success(run_fr(temp.path(), &["--json", "Hermes SQLite reply"]));
+    let payload: Value = serde_json::from_str(&stdout).unwrap();
+    let sessions = payload["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["agent"], "hermes");
+    assert_eq!(sessions[0]["id"], "20260715_120000_abc123");
+    assert_eq!(sessions[0]["directory"], "/repo/hermes");
+    assert_eq!(
+        sessions[0]["resume_command"],
+        json!(["hermes", "--resume", "20260715_120000_abc123"])
+    );
+
+    let (yolo_stdout, _) =
+        assert_success(run_fr(temp.path(), &["--json", "--yolo", "agent:hermes"]));
+    let yolo_payload: Value = serde_json::from_str(&yolo_stdout).unwrap();
+    assert_eq!(
+        yolo_payload["sessions"][0]["resume_command"],
+        json!(["hermes", "--yolo", "--resume", "20260715_120000_abc123"])
+    );
+
+    let custom_home = TempDir::new().unwrap();
+    let custom_hermes_root = custom_home.path().join("custom-hermes");
+    write_hermes_session(
+        custom_home.path(),
+        "hermes-env",
+        "/repo/hermes-env",
+        "Custom HERMES_HOME session",
+        "Custom profile prompt",
+    );
+    fs::rename(custom_home.path().join(".hermes"), &custom_hermes_root).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fr"))
+        .args(["--json", "agent:hermes"])
+        .env_clear()
+        .env("HOME", custom_home.path())
+        .env("HERMES_HOME", &custom_hermes_root)
+        .output()
+        .unwrap();
+    let (env_stdout, env_stderr) = assert_success(output);
+    assert!(env_stderr.is_empty());
+    let env_payload: Value = serde_json::from_str(&env_stdout).unwrap();
+    let env_sessions = env_payload["sessions"].as_array().unwrap();
+    assert_eq!(env_sessions.len(), 1);
+    assert_eq!(env_sessions[0]["id"], "hermes-env");
+}
+
 #[test]
 fn lists_vibe_unified_sessions() {
     let temp = TempDir::new().unwrap();
@@ -1038,6 +1151,13 @@ fn incremental_refresh_after_rebuild_reparses_nothing() {
         "/repo/backend",
         "Claude parity session prompt",
     );
+    write_hermes_session(
+        temp.path(),
+        "parity-hermes",
+        "/repo/backend",
+        "Hermes parity session",
+        "Hermes parity session prompt",
+    );
     assert_success(run_fr(temp.path(), &["--rebuild", "--list"]));
 
     let output = Command::new(env!("CARGO_BIN_EXE_fr"))
@@ -1049,7 +1169,7 @@ fn incremental_refresh_after_rebuild_reparses_nothing() {
         .unwrap();
     let (_, stderr) = assert_success(output);
 
-    for agent in ["codex", "claude"] {
+    for agent in ["codex", "claude", "hermes"] {
         let line = stderr
             .lines()
             .find(|line| line.starts_with(&format!("refresh {agent}:")))
