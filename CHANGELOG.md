@@ -1,3 +1,26 @@
+# [2.16.0](https://github.com/angristan/fast-resume/compare/v2.15.2...v2.16.0) (2026-12-01)
+
+### Bug Fixes
+
+* **claude:** skip injected skill text and task notifications ([#128](https://github.com/angristan/fast-resume/issues/128)) ([3da5755](https://github.com/angristan/fast-resume/commit/3da5755d518de4d50ba96d56aff878f5bd861712))
+* **codex:** drop pasted image labels from user messages ([#129](https://github.com/angristan/fast-resume/issues/129)) ([ec54a13](https://github.com/angristan/fast-resume/commit/ec54a13b9b001ba30df2f567592b64c5defa40ad)), closes [#1](https://github.com/angristan/fast-resume/issues/1)
+* **codex:** only mark sessions yolo with full access and no approvals ([#119](https://github.com/angristan/fast-resume/issues/119)) ([8f84af6](https://github.com/angristan/fast-resume/commit/8f84af6201b154a00265dd306afd40cb8fcd2f68))
+* **codex:** skip injected context in user messages ([#121](https://github.com/angristan/fast-resume/issues/121)) ([ff32397](https://github.com/angristan/fast-resume/commit/ff3239745b02d15636d1e3dca5018fc83f626653))
+* **config:** respect agent storage environment variables ([#112](https://github.com/angristan/fast-resume/issues/112)) ([81cbcd5](https://github.com/angristan/fast-resume/commit/81cbcd581cb030f68b05c04977c81f0eeddcaab8))
+* **copilot-cli:** title sessions with their workspace name ([#127](https://github.com/angristan/fast-resume/issues/127)) ([290b9c4](https://github.com/angristan/fast-resume/commit/290b9c42c1b6b87b0db407bbd24b6d47e0f37c73))
+* **crush:** keep sessions when a project folder is unreadable ([#120](https://github.com/angristan/fast-resume/issues/120)) ([e3916fd](https://github.com/angristan/fast-resume/commit/e3916fd20e8cffc47f115c64ce30c5d63e36369a))
+* **cursor:** read meta.json sidecar and refresh on mapping changes ([03023df](https://github.com/angristan/fast-resume/commit/03023df94f0541f803f37f74a6fdb0fd1493313e)), closes [#83](https://github.com/angristan/fast-resume/issues/83)
+* **cursor:** strip injected user context from sessions ([5d9333d](https://github.com/angristan/fast-resume/commit/5d9333dc3caf12e8b476b76d618f5523ea0cdfd5))
+* **cursor:** support current CLI metadata ([0a14cd5](https://github.com/angristan/fast-resume/commit/0a14cd5bf0b233e1205eb3b94a0e0f27645164d1))
+* **tui:** fall back to OSC 52 when no clipboard is available ([#122](https://github.com/angristan/fast-resume/issues/122)) ([bd2ae13](https://github.com/angristan/fast-resume/commit/bd2ae13bdca2db5e031f03d70a35c79acfecc3c8))
+* **vibe:** detect auto-approve agent in legacy sessions ([#126](https://github.com/angristan/fast-resume/issues/126)) ([6c6f227](https://github.com/angristan/fast-resume/commit/6c6f22704f5272845e7e3b95f5de476630dc5756))
+* **vibe:** skip tool rows in legacy session messages ([#125](https://github.com/angristan/fast-resume/issues/125)) ([4ce37cd](https://github.com/angristan/fast-resume/commit/4ce37cda574f662a5cc3835e46fb68aafd401cd2))
+
+### Features
+
+* **hermes:** add Hermes session support ([#116](https://github.com/angristan/fast-resume/issues/116)) ([f5f73e9](https://github.com/angristan/fast-resume/commit/f5f73e98c09ee0c816600fca21549c23262357aa))
+* **tui:** clear copy and action messages after 5 seconds ([#124](https://github.com/angristan/fast-resume/issues/124)) ([9c5a040](https://github.com/angristan/fast-resume/commit/9c5a0403a466102820d649313141fd9900f17730))
+
 ## [2.15.2](https://github.com/angristan/fast-resume/compare/v2.15.1...v2.15.2) (2026-11-29)
 
 ### Bug Fixes
