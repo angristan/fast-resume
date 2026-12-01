@@ -713,7 +713,11 @@ fn draw_preview(frame: &mut Frame, area: Rect, state: &AppState) {
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(state.theme.panel_border))
-        .title(" Preview ");
+        .title(if state.preview_newest_first {
+            " Preview · newest first "
+        } else {
+            " Preview "
+        });
     let inner = block.inner(area).inner(Margin {
         vertical: 0,
         horizontal: 1,
@@ -839,7 +843,7 @@ fn footer_line(status: &str, width: u16, theme: &Theme) -> Line<'static> {
 }
 
 fn draw_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let popup = centered_rect(68, 23, area);
+    let popup = centered_rect(68, 24, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -867,6 +871,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::raw("  Ctrl+Y                      Copy resume command"),
         Line::raw("  Ctrl+P                      Toggle preview"),
         Line::raw("  Alt++ / Alt+-               Scroll preview"),
+        Line::raw("  Ctrl+R                      Reverse preview order"),
         Line::raw("  Mouse wheel                 Scroll under pointer"),
         Line::raw("  Esc / Ctrl+C                Quit"),
         Line::raw(""),

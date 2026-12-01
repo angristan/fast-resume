@@ -195,6 +195,7 @@ Press `F1` in the TUI to show all keyboard shortcuts.
 | --- | --- |
 | `Ctrl+P` | Toggle the preview pane |
 | `Alt`+`+` / `Alt`+`-` | Scroll the preview pane |
+| `Ctrl+R` | Show the preview's newest messages first, or switch back |
 | Mouse wheel | Scroll the list or preview under the pointer |
 | `Ctrl+Y` | Copy the complete resume command |
 | `F1` | Show or close keyboard help |

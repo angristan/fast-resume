@@ -137,7 +137,7 @@ Keystroke ──► redraw input ──► search worker ──► Tantivy
 - **Reload path:** refresh the Tantivy reader and re-run the active query.
 - **Failure path:** keep the current results and show the error instead of presenting an empty successful search.
 
-The preview renders roles and code blocks, highlights query terms, and scrolls independently from the result list. Agent artwork uses the terminal's supported image protocol and compensates for terminal cell geometry.
+The preview renders roles and code blocks, highlights query terms, and scrolls independently from the result list. It shows the start of the conversation, or the text after the first query match. `Ctrl+R` shows the end instead, or the text before the last match, with the newest message first. Agent artwork uses the terminal's supported image protocol and compensates for terminal cell geometry.
 
 ## Resume handoff
 

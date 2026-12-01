@@ -435,6 +435,26 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_r_reverses_the_cached_preview_order() {
+        let mut state = test_state(Vec::new());
+        let mut session = session("preview-order");
+        session.content = "» older prompt\n\n  newer reply".to_string();
+        let first_line = |state: &AppState| format!("{:?}", state.preview_lines(&session)[0]);
+        assert!(first_line(&state).contains("older prompt"));
+        state.preview_scroll = 3;
+
+        handle_key(&mut state, key(KeyCode::Char('r'), KeyModifiers::CONTROL)).unwrap();
+
+        assert!(state.preview_newest_first);
+        assert_eq!(state.preview_scroll, 0);
+        assert!(state.query.is_empty());
+        assert!(first_line(&state).contains("newer reply"));
+
+        handle_key(&mut state, key(KeyCode::Char('r'), KeyModifiers::CONTROL)).unwrap();
+        assert!(first_line(&state).contains("older prompt"));
+    }
+
+    #[test]
     fn pending_search_requests_coalesce_to_latest() {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(search_request(2, "second")).unwrap();
