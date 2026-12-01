@@ -24,7 +24,17 @@ brew upgrade fast-resume
 
 ## Nix
 
-Run the source package without installing it:
+fast-resume is in Nixpkgs (NixOS 26.11 and unstable):
+
+```bash
+nix run nixpkgs#fast-resume
+nix profile install nixpkgs#fast-resume
+```
+
+On NixOS, add `pkgs.fast-resume` to `environment.systemPackages`.
+
+Nixpkgs can trail fast-resume releases. For the latest version, use this
+repository's flake. Run the source package without installing it:
 
 ```bash
 nix run github:angristan/fast-resume
