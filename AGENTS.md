@@ -22,6 +22,7 @@
 
 - Implement the `Adapter` contract in `src/adapters/` and register it in `src/adapters/mod.rs`.
 - Build file-backed incremental refresh on `shared::incremental_scan`: write a file scan and a parser, and pass both through it. It owns the deletion-safety rule (incomplete scans never delete). Use `shared::build_resume_command` for the standard binary/yolo/resume shape.
+- Check every format assumption against the agent's source code when it is public. This covers storage paths, environment variables, file or table schemas, message roles, injected markers, hidden or automated session filters, and resume flags. For closed-source agents, check official docs and real session files from a current version. Sample files and other adapters' code are not enough. Name the upstream commit or version you checked in the PR description.
 - Update agent metadata and source paths in `src/config.rs`.
 - Add focused parser, incremental refresh, deletion-safety, and resume-command tests.
 - Add binary coverage in `tests/cli.rs`.
