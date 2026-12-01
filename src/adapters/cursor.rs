@@ -26,6 +26,9 @@ type SessionFiles = HashMap<String, (PathBuf, f64)>;
 /// Workspace hash -> (workspace path, newest mtime of a worker.log naming it).
 type WorkspaceIndex = HashMap<String, (String, f64)>;
 
+/// Cursor names every new chat "New Agent" until it is renamed.
+const CURSOR_DEFAULT_TITLE: &str = "New Agent";
+
 #[derive(Debug, Clone)]
 pub struct CursorAdapter {
     chats_dir: PathBuf,
@@ -69,8 +72,8 @@ impl CursorAdapter {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn new_with_projects_dir(chats_dir: PathBuf, projects_dir: PathBuf) -> Self {
+    #[cfg(test)]
+    fn new_with_projects_dir(chats_dir: PathBuf, projects_dir: PathBuf) -> Self {
         Self {
             chats_dir,
             projects_dir,
@@ -203,21 +206,32 @@ impl CursorAdapter {
             }
         }
 
+        // Read the workspace hint from Cursor's injected `<user_info>` block
+        // before the wrappers are stripped from the indexed text.
+        let user_info_workspace = messages
+            .iter()
+            .filter(|message| message.user)
+            .find_map(|message| cursor_workspace_from_user_info(path, &message.text));
+        for message in messages.iter_mut().filter(|message| message.user) {
+            message.text = strip_cursor_user_wrappers(&message.text);
+        }
+        messages.retain(|message| !message.text.trim().is_empty());
+
         let first_user = messages
             .iter()
-            .find(|message| message.user && !message.text.trim().is_empty())
+            .find(|message| message.user)
             .map(|message| message.text.trim().to_string());
         let Some(first_user) = first_user else {
             return Ok(None);
         };
         if title.trim().is_empty() {
-            title = first_user.clone();
+            title = first_user;
         }
         if directory.trim().is_empty() {
             directory = cursor_directory_from_path(path, workspace_by_hash);
         }
         if directory.trim().is_empty() {
-            directory = cursor_workspace_from_user_info(path, &first_user).unwrap_or_default();
+            directory = user_info_workspace.unwrap_or_default();
         }
         let timestamp = messages
             .iter()
@@ -228,7 +242,6 @@ impl CursorAdapter {
         let user_turns = messages.iter().filter(|message| message.user).count();
         let content = messages
             .into_iter()
-            .filter(|message| !message.text.trim().is_empty())
             .map(|message| {
                 format!(
                     "{}{}",
@@ -438,6 +451,7 @@ fn apply_cursor_metadata(
             .get("name")
             .or_else(|| value.get("title"))
             .and_then(Value::as_str)
+            .filter(|name| *name != CURSOR_DEFAULT_TITLE)
             .unwrap_or_default()
             .to_string();
     }
@@ -586,6 +600,57 @@ fn cursor_workspace_path_from_log_line(line: &str) -> Option<String> {
 /// Cursor injects a `<user_info>` block with `Workspace Path: ...` into the
 /// first user message. Accept it only when it hashes to the chat's parent
 /// directory name, so stray text in a prompt cannot set the directory.
+/// Removes the context Cursor wraps around user turns: the `<user_info>`
+/// environment preamble and `<timestamp>` tags. When `<user_query>` blocks are
+/// present, their bodies are the typed prompt.
+fn strip_cursor_user_wrappers(text: &str) -> String {
+    let text = remove_tag_blocks(&remove_tag_blocks(text, "user_info"), "timestamp");
+    let queries = tag_bodies(&text, "user_query");
+    if queries.is_empty() {
+        text.trim().to_string()
+    } else {
+        queries.join("\n\n")
+    }
+}
+
+/// Removes every complete `<tag>...</tag>` block. An unterminated block is
+/// kept, so a stray opening tag cannot hide the rest of a prompt.
+fn remove_tag_blocks(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        rest = &after_open[end + close.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn tag_bodies<'a>(text: &'a str, tag: &str) -> Vec<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut bodies = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        let body = after_open[..end].trim();
+        if !body.is_empty() {
+            bodies.push(body);
+        }
+        rest = &after_open[end + close.len()..];
+    }
+    bodies
+}
+
 fn cursor_workspace_from_user_info(path: &Path, first_user: &str) -> Option<String> {
     let encoded = path.parent()?.parent()?.file_name()?.to_str()?;
     first_user
@@ -835,6 +900,70 @@ mod tests {
                 ("u1", json!({"role":"user","content":user_text}).to_string()),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn strips_injected_user_context_and_default_title() {
+        let temp = tempdir().unwrap();
+        let workspace = "/work/wrapped";
+        let chats = temp.path().join("chats");
+        let session_dir = chats
+            .join(cursor_workspace_hash(workspace))
+            .join("wrapped-session");
+        fs::create_dir_all(&session_dir).unwrap();
+        let connection = Connection::open(session_dir.join("store.db")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE meta (key TEXT, value BLOB); CREATE TABLE blobs (key TEXT, value BLOB);",
+            )
+            .unwrap();
+        let meta = json!({"name": "New Agent", "isRunEverything": false}).to_string();
+        let hex_meta: String = meta.bytes().map(|byte| format!("{byte:02x}")).collect();
+        connection
+            .execute("INSERT INTO meta (key, value) VALUES ('0', ?1)", [hex_meta])
+            .unwrap();
+        let blobs = [
+            json!({"role": "system", "content": "You are a coding agent."}),
+            json!({"role": "user", "content": format!(
+                "<user_info>\nOS Version: darwin 25.0.0\nShell: zsh\nWorkspace Path: {workspace}\n</user_info>"
+            )}),
+            json!({"role": "user", "content": [{"type": "text", "text":
+                "<timestamp>Monday, Dec 1, 2026</timestamp>\n<user_query>\nFix the flaky test\n</user_query>"
+            }]}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "Fixed it."}]}),
+        ];
+        for (index, blob) in blobs.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO blobs (key, value) VALUES (?1, ?2)",
+                    (format!("b{index}"), blob.to_string()),
+                )
+                .unwrap();
+        }
+
+        let adapter = CursorAdapter::new_with_projects_dir(chats, temp.path().join("projects"));
+        let sessions = adapter.find_sessions();
+
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.title, "Fix the flaky test");
+        assert_eq!(session.directory, workspace);
+        assert_eq!(session.message_count, 1);
+        assert_eq!(session.content, "» Fix the flaky test\n\n  Fixed it.");
+    }
+
+    #[test]
+    fn keeps_unterminated_wrapper_text() {
+        assert_eq!(
+            strip_cursor_user_wrappers("<user_info> is a tag I am asking about"),
+            "<user_info> is a tag I am asking about"
+        );
+        assert_eq!(
+            strip_cursor_user_wrappers(
+                "<user_query>first</user_query> <user_query>second</user_query>"
+            ),
+            "first\n\nsecond"
+        );
     }
 
     #[test]
