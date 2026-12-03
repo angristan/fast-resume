@@ -19,7 +19,6 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 
 use crate::index::{INDEX_REFRESH_BATCH_SIZE, SessionIndex};
-use crate::model::Session;
 use crate::search::SearchEngine;
 
 mod images;
@@ -36,7 +35,7 @@ use images::AgentImages;
 use input::handle_key;
 use layout::ScrollTarget;
 use render::draw;
-use state::{AppState, ScanMessage, SearchRequest, handle_scan_message};
+use state::{AppState, ScanMessage, SearchPage, SearchRequest, handle_scan_message};
 
 pub use images::ImageProtocol;
 pub use theme::ThemeMode;
@@ -145,6 +144,9 @@ fn run_loop(
                 needs_draw = true;
             }
         }
+        if state.load_more_if_needed() {
+            start_search_if_requested(state, &search_tx);
+        }
 
         if state.expire_status(Instant::now()) {
             needs_draw = true;
@@ -234,7 +236,7 @@ fn handle_event(
 
 struct SearchResult {
     generation: u64,
-    visible: std::result::Result<Vec<Session>, String>,
+    visible: std::result::Result<SearchPage, String>,
     elapsed_ms: f64,
     preserve_selection: Option<(String, String)>,
 }
@@ -280,12 +282,13 @@ fn run_search(engine: &mut SearchEngine, request: SearchRequest) -> SearchResult
         if request.reload_index {
             engine.reload()?;
         }
-        engine.search_result(
+        let (sessions, total) = engine.search_result_with_total(
             &request.query,
             request.agent_filter.as_deref(),
             request.directory_filter.as_deref(),
-            100,
-        )
+            request.limit,
+        )?;
+        anyhow::Ok(SearchPage { sessions, total })
     })()
     .map_err(|error| format!("{error:#}"));
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -470,6 +473,7 @@ mod tests {
             directory_filter: None,
             preserve_selection: None,
             reload_index: false,
+            limit: super::state::RESULTS_PAGE,
         }
     }
 
@@ -1681,6 +1685,73 @@ mod tests {
             Some(super::TuiExit::Resume { command, .. }) => command,
             _ => panic!("expected a resume exit"),
         }
+    }
+
+    /// Runs the pending search the way the search worker does and applies
+    /// its result.
+    fn finish_search(state: &mut AppState) {
+        let request = state.take_search_request().expect("a search was requested");
+        let result = super::run_search(&mut state.engine.clone(), request);
+        assert!(state.apply_search_result(
+            result.generation,
+            result.visible.unwrap(),
+            0.0,
+            result.preserve_selection.as_ref()
+        ));
+    }
+
+    #[test]
+    fn selecting_near_the_end_loads_the_next_page() {
+        let mut state = test_state(vibe_sessions(250));
+        assert_eq!((state.visible.len(), state.match_count), (100, 250));
+        assert!(screen(&drawn(&state)).contains("100 of 250 shown"));
+
+        state.select(70);
+        assert!(
+            !state.load_more_if_needed(),
+            "the selection is far from the end"
+        );
+
+        state.select(85);
+        let selected = state.selected_session().unwrap().id.clone();
+        state.preview_scroll_target = 4;
+        assert!(state.load_more_if_needed());
+        finish_search(&mut state);
+
+        assert_eq!(state.visible.len(), 200);
+        assert_eq!(state.selected_session().unwrap().id, selected);
+        assert_eq!(state.preview_scroll_target, 4, "the preview kept its place");
+        assert!(screen(&drawn(&state)).contains("200 of 250 shown"));
+
+        state.select(199);
+        assert!(state.load_more_if_needed());
+        finish_search(&mut state);
+        assert_eq!(state.visible.len(), 250);
+        assert!(!state.load_more_if_needed(), "every match is loaded");
+        assert!(screen(&drawn(&state)).contains(" 250 shown / 250 indexed"));
+    }
+
+    #[test]
+    fn refreshes_keep_loaded_pages_and_new_searches_start_over() {
+        let mut state = test_state(vibe_sessions(250));
+        state.select(90);
+        assert!(state.load_more_if_needed());
+        finish_search(&mut state);
+        assert_eq!(state.visible.len(), 200);
+
+        state.request_search_preserving_selection(true);
+        assert_eq!(state.take_search_request().unwrap().limit, 200);
+
+        state.request_search();
+        assert_eq!(state.take_search_request().unwrap().limit, 100);
+    }
+
+    #[test]
+    fn a_pending_search_delays_loading_more() {
+        let mut state = test_state(vibe_sessions(250));
+        state.select(95);
+        state.request_search_preserving_selection(true);
+        assert!(!state.load_more_if_needed());
     }
 
     fn vibe_sessions(count: usize) -> Vec<Session> {

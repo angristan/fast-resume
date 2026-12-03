@@ -61,10 +61,14 @@ fn header_line(state: &AppState, width: u16) -> Line<'static> {
     ];
     let count_agent_filter = state.count_agent_filter();
     let count = state.engine.count_for_agent(count_agent_filter.as_deref());
+    // Results load in pages, so the list can hold fewer than all matches.
+    let shown = if state.visible.len() < state.match_count {
+        format!("{} of {}", state.visible.len(), state.match_count)
+    } else {
+        state.visible.len().to_string()
+    };
     let right = format!(
-        "{} shown / {} indexed   {:.1}ms",
-        state.visible.len(),
-        count,
+        "{shown} shown / {count} indexed   {:.1}ms",
         state.last_search_ms
     );
     let right_width = right.width();

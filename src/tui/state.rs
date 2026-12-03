@@ -16,6 +16,11 @@ const DATE_SUGGESTIONS: [&str; 4] = ["today", "yesterday", "week", "month"];
 
 pub(super) const PENDING_SEARCH_STATUS: &str = "searching; press again when results update";
 pub(super) const NOTICE_DURATION: Duration = Duration::from_secs(5);
+/// Results loaded per search. Scrolling near the end loads this many more.
+pub(super) const RESULTS_PAGE: usize = 100;
+/// How close the selection gets to the last loaded result before the next
+/// page loads.
+const LOAD_MORE_MARGIN: usize = 20;
 
 pub(super) enum ScanMessage {
     Progress {
@@ -43,6 +48,22 @@ pub(super) struct SearchRequest {
     pub(super) directory_filter: Option<String>,
     pub(super) preserve_selection: Option<(String, String)>,
     pub(super) reload_index: bool,
+    /// How many results to load.
+    pub(super) limit: usize,
+}
+
+/// Loaded search results and the number of sessions that match in total.
+pub(super) struct SearchPage {
+    pub(super) sessions: Vec<Session>,
+    pub(super) total: usize,
+}
+
+impl From<Vec<Session>> for SearchPage {
+    /// A page that holds every match.
+    fn from(sessions: Vec<Session>) -> Self {
+        let total = sessions.len();
+        Self { sessions, total }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +92,10 @@ pub(super) struct AppState {
     pub(super) engine: SearchEngine,
     preview_cache: RefCell<Option<PreviewCache>>,
     pub(super) visible: Vec<Session>,
+    /// How many sessions match the search. `visible` holds the first ones.
+    pub(super) match_count: usize,
+    /// How many results the next search loads.
+    result_limit: usize,
     pub(super) query: String,
     pub(super) cursor: usize,
     pub(super) selected: usize,
@@ -145,6 +170,8 @@ impl AppState {
             engine,
             preview_cache: RefCell::new(None),
             visible: Vec::new(),
+            match_count: 0,
+            result_limit: RESULTS_PAGE,
             cursor: query.chars().count(),
             query,
             selected: 0,
@@ -196,19 +223,25 @@ impl AppState {
         let start = Instant::now();
         let agent_filter = self.effective_agent_filter();
         let directory_filter = self.effective_directory_filter();
-        self.visible = self.engine.search(
-            &self.query,
-            agent_filter.as_deref(),
-            directory_filter.as_deref(),
-            100,
-        );
+        self.result_limit = RESULTS_PAGE;
+        (self.visible, self.match_count) = self
+            .engine
+            .search_result_with_total(
+                &self.query,
+                agent_filter.as_deref(),
+                directory_filter.as_deref(),
+                self.result_limit,
+            )
+            .unwrap_or_default();
         self.last_search_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.update_selection_after_search(selected_session.as_ref());
         self.reset_preview_scroll();
     }
 
+    /// Searches again for a changed query or filter, from the first page.
     pub(super) fn request_search(&mut self) {
         self.search_preserve_selection = None;
+        self.result_limit = RESULTS_PAGE;
         self.search_requested = true;
     }
 
@@ -239,26 +272,48 @@ impl AppState {
             directory_filter: self.effective_directory_filter(),
             preserve_selection,
             reload_index,
+            limit: self.result_limit,
         })
+    }
+
+    /// Loads another page of results when the selection gets near the last
+    /// loaded result and more sessions match. Returns whether it asked for a
+    /// search.
+    pub(super) fn load_more_if_needed(&mut self) -> bool {
+        if self.search_pending()
+            || self.result_limit >= self.match_count
+            || self.selected + LOAD_MORE_MARGIN < self.visible.len()
+        {
+            return false;
+        }
+        self.result_limit += RESULTS_PAGE;
+        self.request_search_preserving_selection(false);
+        true
     }
 
     pub(super) fn apply_search_result(
         &mut self,
         generation: u64,
-        visible: Vec<Session>,
+        page: impl Into<SearchPage>,
         elapsed_ms: f64,
         preserve_selection: Option<&(String, String)>,
     ) -> bool {
         if generation != self.search_generation {
             return false;
         }
+        let page = page.into();
         let selected_session = preserve_selection.and_then(|_| self.selected_session_key());
-        self.visible = visible;
+        self.visible = page.sessions;
+        self.match_count = page.total;
         self.last_search_ms = elapsed_ms;
         self.applied_search_generation = generation;
         self.update_selection_after_search(selected_session.as_ref());
         self.search_preserve_selection = None;
-        self.reset_preview_scroll();
+        // Loading more results or refreshing the index keeps the preview
+        // where it was when the same session stays selected.
+        if selected_session.is_none() || self.selected_session_key() != selected_session {
+            self.reset_preview_scroll();
+        }
         if self.status == PENDING_SEARCH_STATUS {
             self.status.clear();
         }
