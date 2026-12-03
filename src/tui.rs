@@ -949,6 +949,90 @@ mod tests {
         assert!(scroll_thumb_rows(&drawn(&state)).is_empty());
     }
 
+    fn many_sessions(count: usize) -> Vec<Session> {
+        (0..count).map(|n| session(&n.to_string())).collect()
+    }
+
+    /// The Sessions pane's rows: its right border column, and the text of
+    /// each result row from top to bottom.
+    fn results_pane(terminal: &TestTerminal) -> (u16, Vec<String>) {
+        let buffer = terminal.backend().buffer();
+        let row_text = |y: u16| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let title_row = (0..buffer.area.height)
+            .find(|&y| row_text(y).contains(" Sessions "))
+            .unwrap();
+        let border_x = (0..buffer.area.width)
+            .find(|&x| buffer[(x, title_row)].symbol() == "╮")
+            .unwrap();
+        let rows = (title_row + 2..buffer.area.height)
+            .map(|y| {
+                (1..border_x)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .take_while(|row| row.contains("Session "))
+            .collect();
+        (border_x, rows)
+    }
+
+    #[test]
+    fn moving_up_moves_the_highlight_before_the_list() {
+        let mut state = test_state(many_sessions(50));
+        let mut terminal = drawn(&state);
+        state.move_selection(30);
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        let (_, before) = results_pane(&terminal);
+        assert!(before.last().unwrap().starts_with('▸'));
+
+        state.move_selection(-1);
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        let (_, after) = results_pane(&terminal);
+
+        let titles = |rows: &[String]| {
+            rows.iter()
+                .map(|row| row.trim_start_matches(['▸', ' ']).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles(&after), titles(&before), "the list scrolled");
+        assert!(after[after.len() - 2].starts_with('▸'));
+    }
+
+    #[test]
+    fn results_scrollbar_follows_the_list() {
+        let mut state = test_state(many_sessions(50));
+        let mut terminal = drawn(&state);
+        let (border_x, rows) = results_pane(&terminal);
+        let thumb_rows = |terminal: &TestTerminal| {
+            let buffer = terminal.backend().buffer();
+            (0..buffer.area.height)
+                .filter(|&y| buffer[(border_x, y)].symbol() == "┃")
+                .collect::<Vec<_>>()
+        };
+        let top = thumb_rows(&terminal);
+        let first_row = top[0];
+
+        state.move_selection(49);
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        let bottom = thumb_rows(&terminal);
+
+        assert_eq!(*bottom.last().unwrap(), first_row + rows.len() as u16 - 1);
+        assert!(bottom[0] > first_row);
+    }
+
+    #[test]
+    fn results_scrollbar_is_hidden_when_the_list_fits() {
+        let state = test_state(many_sessions(3));
+        let terminal = drawn(&state);
+        let (border_x, _) = results_pane(&terminal);
+        let buffer = terminal.backend().buffer();
+
+        assert!((0..buffer.area.height).all(|y| buffer[(border_x, y)].symbol() != "┃"));
+    }
+
     #[test]
     fn mouse_wheel_outside_main_area_is_ignored() {
         let mut state = test_state(vec![session("a")]);

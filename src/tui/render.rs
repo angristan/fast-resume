@@ -492,16 +492,38 @@ fn draw_results(frame: &mut Frame, area: Rect, state: &AppState) {
     if max_rows == 0 {
         return;
     }
-    let start = state
-        .selected
-        .saturating_sub(max_rows.saturating_sub(1))
-        .min(state.visible.len().saturating_sub(1));
+    let start = results_offset(
+        state.results_offset.get(),
+        state.selected,
+        max_rows,
+        state.visible.len(),
+    );
+    state.results_offset.set(start);
     let end = (start + max_rows).min(state.visible.len());
 
     for (screen_row, session) in state.visible[start..end].iter().enumerate() {
         let row_y = rows_area.y + screen_row as u16;
         let selected = start + screen_row == state.selected;
         draw_result_row(frame, rows_area, row_y, columns, session, selected, state);
+    }
+
+    let max_offset = state.visible.len().saturating_sub(max_rows);
+    if max_offset > 0 {
+        draw_border_scrollbar(frame, area, rows_area, max_offset, start, state);
+    }
+}
+
+/// Returns the first result row to show. It keeps the previous frame's first
+/// row and scrolls only as far as needed to keep `selected` on screen, the
+/// way ratatui's `List` and `Table` do.
+fn results_offset(previous: usize, selected: usize, rows: usize, len: usize) -> usize {
+    let offset = previous.min(len.saturating_sub(rows));
+    if selected < offset {
+        selected
+    } else if selected >= offset + rows {
+        selected + 1 - rows
+    } else {
+        offset
     }
 }
 
@@ -794,30 +816,33 @@ fn draw_preview(frame: &mut Frame, area: Rect, state: &AppState) {
     let offset = state.preview_scroll.min(limit);
     frame.render_widget(paragraph.scroll((offset, 0)), body_area);
     if limit > 0 {
-        draw_preview_scrollbar(frame, area, body_area, limit, offset, state);
+        draw_border_scrollbar(
+            frame,
+            area,
+            body_area,
+            usize::from(limit),
+            usize::from(offset),
+            state,
+        );
     }
 }
 
-/// Draws the preview's scroll thumb over its right border, beside the text
-/// rows. The border shows through as the track.
-fn draw_preview_scrollbar(
+/// Draws a scroll thumb over the right border of the pane `area`, beside its
+/// scrolling `rows`. The border shows through as the track. `max_offset` is
+/// the largest offset, in rows, that keeps the last row on screen.
+fn draw_border_scrollbar(
     frame: &mut Frame,
     area: Rect,
-    body_area: Rect,
-    limit: u16,
-    offset: u16,
+    rows: Rect,
+    max_offset: usize,
+    offset: usize,
     state: &AppState,
 ) {
-    let track = Rect::new(
-        area.right().saturating_sub(1),
-        body_area.y,
-        1,
-        body_area.height,
-    );
-    // ratatui counts scroll positions, so the last one is `limit`.
-    let mut scrollbar_state = ScrollbarState::new(usize::from(limit) + 1)
-        .viewport_content_length(usize::from(body_area.height))
-        .position(usize::from(offset));
+    let track = Rect::new(area.right().saturating_sub(1), rows.y, 1, rows.height);
+    // ratatui counts scroll positions, so the last one is `max_offset`.
+    let mut scrollbar_state = ScrollbarState::new(max_offset + 1)
+        .viewport_content_length(usize::from(rows.height))
+        .position(offset);
     frame.render_stateful_widget(
         Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
