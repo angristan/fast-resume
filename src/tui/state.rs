@@ -73,7 +73,9 @@ pub(super) struct AppState {
     pub(super) query: String,
     pub(super) cursor: usize,
     pub(super) selected: usize,
+    /// Offset the preview shows. It eases toward `preview_scroll_target`.
     pub(super) preview_scroll: u16,
+    pub(super) preview_scroll_target: u16,
     preview_scroll_limit: Cell<u16>,
     pub(super) agent_filter: Option<String>,
     pub(super) directory_filter: Option<String>,
@@ -135,6 +137,7 @@ impl AppState {
             query,
             selected: 0,
             preview_scroll: 0,
+            preview_scroll_target: 0,
             preview_scroll_limit: Cell::new(u16::MAX),
             agent_filter,
             directory_filter,
@@ -183,7 +186,7 @@ impl AppState {
         );
         self.last_search_ms = start.elapsed().as_secs_f64() * 1000.0;
         self.update_selection_after_search(selected_session.as_ref());
-        self.preview_scroll = 0;
+        self.reset_preview_scroll();
     }
 
     pub(super) fn request_search(&mut self) {
@@ -237,7 +240,7 @@ impl AppState {
         self.applied_search_generation = generation;
         self.update_selection_after_search(selected_session.as_ref());
         self.search_preserve_selection = None;
-        self.preview_scroll = 0;
+        self.reset_preview_scroll();
         if self.status == PENDING_SEARCH_STATUS {
             self.status.clear();
         }
@@ -313,25 +316,46 @@ impl AppState {
         }
         let max = self.visible.len() as isize - 1;
         self.selected = (self.selected as isize + delta).clamp(0, max) as usize;
-        self.preview_scroll = 0;
+        self.reset_preview_scroll();
     }
 
-    /// Scrolls the preview, stopping where its last line reaches the bottom
-    /// of the pane in the last drawn frame.
+    /// Shows the top of the preview at once, without easing.
+    fn reset_preview_scroll(&mut self) {
+        self.preview_scroll = 0;
+        self.preview_scroll_target = 0;
+    }
+
+    /// Moves the preview's scroll target, stopping where its last line
+    /// reaches the bottom of the pane in the last drawn frame. The shown
+    /// offset follows over the next frames: see `step_preview_scroll`.
     pub(super) fn scroll_preview(&mut self, delta: isize) {
         let limit = self.preview_scroll_limit.get();
-        let current = self.preview_scroll.min(limit);
-        let lines = delta.unsigned_abs() as u16;
+        let current = self.preview_scroll_target.min(limit);
+        let lines = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
         let next = if delta < 0 {
             current.saturating_sub(lines)
         } else {
             current.saturating_add(lines)
         };
-        self.preview_scroll = next.min(limit);
+        self.preview_scroll_target = next.min(limit);
     }
 
-    /// Drawing sets the limit because it depends on how lines wrap in the
-    /// pane.
+    /// Whether the shown preview offset still has to move toward its target.
+    pub(super) fn preview_scrolling(&self) -> bool {
+        let limit = self.preview_scroll_limit.get();
+        self.preview_scroll.min(limit) != self.preview_scroll_target.min(limit)
+    }
+
+    /// Moves the shown preview offset one animation frame toward its target.
+    pub(super) fn step_preview_scroll(&mut self) {
+        let limit = self.preview_scroll_limit.get();
+        self.preview_scroll_target = self.preview_scroll_target.min(limit);
+        self.preview_scroll =
+            ease_toward(self.preview_scroll.min(limit), self.preview_scroll_target);
+    }
+
+    /// Sets the largest offset that keeps the preview's last line on screen.
+    /// Drawing sets it because it depends on how lines wrap in the pane.
     pub(super) fn set_preview_scroll_limit(&self, limit: u16) {
         self.preview_scroll_limit.set(limit);
     }
@@ -491,6 +515,25 @@ impl AppState {
         if query_has_agent_filter(&self.query) {
             self.agent_filter = None;
         }
+    }
+}
+
+/// Fraction of the remaining scroll distance the preview covers per frame.
+const PREVIEW_SCROLL_EASE: f32 = 0.3;
+
+/// Returns the next offset on an ease-out glide from `current` to `target`.
+/// Each frame covers part of the remaining distance and at least one line, so
+/// the glide slows near the end and always finishes.
+fn ease_toward(current: u16, target: u16) -> u16 {
+    let distance = current.abs_diff(target);
+    if distance == 0 {
+        return target;
+    }
+    let step = ((f32::from(distance) * PREVIEW_SCROLL_EASE).round() as u16).clamp(1, distance);
+    if current < target {
+        current + step
+    } else {
+        current - step
     }
 }
 

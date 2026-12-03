@@ -2,7 +2,10 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::prelude::Frame;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Wrap,
+};
 use ratatui_image::{Image as TuiImage, protocol::Protocol};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -788,9 +791,42 @@ fn draw_preview(frame: &mut Frame, area: Rect, state: &AppState) {
         .saturating_sub(body_area.height.into());
     let limit = u16::try_from(overflow).unwrap_or(u16::MAX);
     state.set_preview_scroll_limit(limit);
-    frame.render_widget(
-        paragraph.scroll((state.preview_scroll.min(limit), 0)),
-        body_area,
+    let offset = state.preview_scroll.min(limit);
+    frame.render_widget(paragraph.scroll((offset, 0)), body_area);
+    if limit > 0 {
+        draw_preview_scrollbar(frame, area, body_area, limit, offset, state);
+    }
+}
+
+/// Draws the preview's scroll thumb over its right border, beside the text
+/// rows. The border shows through as the track.
+fn draw_preview_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    body_area: Rect,
+    limit: u16,
+    offset: u16,
+    state: &AppState,
+) {
+    let track = Rect::new(
+        area.right().saturating_sub(1),
+        body_area.y,
+        1,
+        body_area.height,
+    );
+    // ratatui counts scroll positions, so the last one is `limit`.
+    let mut scrollbar_state = ScrollbarState::new(usize::from(limit) + 1)
+        .viewport_content_length(usize::from(body_area.height))
+        .position(usize::from(offset));
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(None)
+            .thumb_symbol("┃")
+            .thumb_style(Style::new().fg(state.theme.muted)),
+        track,
+        &mut scrollbar_state,
     );
 }
 
