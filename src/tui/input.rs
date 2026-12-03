@@ -87,7 +87,7 @@ pub(super) fn handle_key(state: &mut AppState, key: KeyEvent) -> Result<Option<T
     Ok(None)
 }
 
-fn begin_action(state: &mut AppState, action: PendingAction) -> Result<Option<TuiExit>> {
+pub(super) fn begin_action(state: &mut AppState, action: PendingAction) -> Result<Option<TuiExit>> {
     if state.search_pending() {
         state.set_status(PENDING_SEARCH_STATUS);
         return Ok(None);
@@ -130,28 +130,27 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> Result<Option<TuiExi
             modal.selected = !modal.selected;
         }
         (KeyCode::Char('y') | KeyCode::Char('Y'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            let action = modal.action;
-            let session = modal.session.clone();
-            state.modal = None;
-            return finish_action(state, action, true, session);
+            return confirm_modal(state, true);
         }
         (KeyCode::Char('n') | KeyCode::Char('N'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-            let action = modal.action;
-            let session = modal.session.clone();
-            state.modal = None;
-            return finish_action(state, action, false, session);
+            return confirm_modal(state, false);
         }
         (KeyCode::Enter, _) => {
             let yolo = modal.selected;
-            let action = modal.action;
-            let session = modal.session.clone();
-            state.modal = None;
-            return finish_action(state, action, yolo, session);
+            return confirm_modal(state, yolo);
         }
         _ => {}
     }
 
     Ok(None)
+}
+
+/// Closes the yolo confirmation and runs its action, with yolo or without.
+pub(super) fn confirm_modal(state: &mut AppState, yolo: bool) -> Result<Option<TuiExit>> {
+    let Some(modal) = state.modal.take() else {
+        return Ok(None);
+    };
+    finish_action(state, modal.action, yolo, modal.session)
 }
 
 fn finish_action(

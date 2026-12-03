@@ -195,12 +195,25 @@ Press `F1` in the TUI to show all keyboard shortcuts.
 | --- | --- |
 | `Ctrl+P` | Toggle the preview pane |
 | `Alt`+`+` / `Alt`+`-` | Scroll the preview pane |
-| Mouse wheel | Scroll the list or preview under the pointer |
 | `Ctrl+Y` | Copy the complete resume command |
 | `F1` | Show or close keyboard help |
 | `Esc` / `Ctrl+C` | Quit |
 
 When the system clipboard is unavailable, for example over SSH, `Ctrl+Y` asks the terminal to copy with an OSC 52 escape sequence. The terminal must support OSC 52, and terminal multiplexers such as tmux must be configured to pass it through.
+
+### Mouse
+
+| Mouse | Action |
+| --- | --- |
+| Wheel | Scroll the list or preview under the pointer |
+| Click a result | Select it |
+| Double-click a result | Resume it, like `Enter` |
+| Click an agent tab | Filter by that agent, or show all agents with `All` |
+| Click No or Yolo | Answer the yolo confirmation |
+| Click outside the yolo confirmation | Cancel it |
+| Click anywhere while help is open | Close help |
+
+Because fast-resume captures the mouse, dragging does not select text. Hold `Shift` while dragging to select text with the terminal; iTerm2 uses `Option` instead.
 
 ### Yolo confirmation
 
