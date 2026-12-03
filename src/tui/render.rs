@@ -35,7 +35,18 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) {
     if state.show_help {
         draw_help_modal(frame, area, &state.theme, &state.click_regions);
     } else if let Some(modal) = &state.modal {
-        draw_yolo_modal(frame, area, modal, &state.theme, &state.click_regions);
+        let hovered = match state.hover {
+            Some(ClickTarget::YoloButton { yolo }) => Some(yolo),
+            _ => None,
+        };
+        draw_yolo_modal(
+            frame,
+            area,
+            modal,
+            hovered,
+            &state.theme,
+            &state.click_regions,
+        );
     }
 }
 
@@ -199,6 +210,7 @@ fn draw_filters(frame: &mut Frame, area: Rect, state: &AppState) {
             "All",
             None,
             state.all_agent_filter_active(),
+            state.hover == Some(ClickTarget::AgentTab(None)),
             state.theme.foreground,
             None,
             &state.theme,
@@ -236,6 +248,7 @@ fn draw_filters(frame: &mut Frame, area: Rect, state: &AppState) {
             label,
             count,
             active,
+            state.hover == Some(ClickTarget::AgentTab(Some(*agent))),
             state.theme.agent_color(config),
             icon,
             &state.theme,
@@ -383,6 +396,7 @@ fn draw_filter_tab(
     label: &str,
     count: Option<usize>,
     active: bool,
+    hovered: bool,
     color: Color,
     icon: Option<&Protocol>,
     theme: &Theme,
@@ -395,23 +409,20 @@ fn draw_filter_tab(
         return x.saturating_add(tab_width);
     }
 
-    let background_style = if active {
+    // The active tab and the tab under the pointer share the tinted
+    // background. Only the active tab gets the bar and bold label.
+    let background_style = if active || hovered {
         Style::new().bg(theme.filter_selected_bg)
     } else {
         Style::new()
     };
     let label_style = if active {
-        Style::new()
-            .fg(color)
-            .bg(theme.filter_selected_bg)
-            .add_modifier(Modifier::BOLD)
+        background_style.fg(color).add_modifier(Modifier::BOLD)
     } else {
-        Style::new().fg(color)
+        background_style.fg(color)
     };
-    let count_style = if active {
-        Style::new()
-            .fg(theme.secondary)
-            .bg(theme.filter_selected_bg)
+    let count_style = if active || hovered {
+        background_style.fg(theme.secondary)
     } else {
         Style::new().fg(theme.muted)
     };
@@ -517,8 +528,15 @@ fn draw_results(frame: &mut Frame, area: Rect, state: &AppState) {
 
     for (screen_row, session) in state.visible[start..end].iter().enumerate() {
         let row_y = rows_area.y + screen_row as u16;
-        let selected = start + screen_row == state.selected;
-        draw_result_row(frame, rows_area, row_y, columns, session, selected, state);
+        draw_result_row(
+            frame,
+            rows_area,
+            row_y,
+            columns,
+            session,
+            start + screen_row,
+            state,
+        );
         state.click_regions.add(
             Rect::new(rows_area.x, row_y, rows_area.width, 1),
             ClickTarget::Result(start + screen_row),
@@ -644,13 +662,16 @@ fn draw_result_row(
     row_y: u16,
     columns: ResultColumns,
     session: &Session,
-    selected: bool,
+    index: usize,
     state: &AppState,
 ) {
+    let selected = index == state.selected;
     let row_style = if selected {
         Style::new()
             .bg(state.theme.selected_bg)
             .fg(state.theme.selected_fg)
+    } else if state.hover == Some(ClickTarget::Result(index)) {
+        Style::new().bg(state.theme.filter_selected_bg)
     } else {
         Style::new()
     };
@@ -968,6 +989,7 @@ fn draw_yolo_modal(
     frame: &mut Frame,
     area: Rect,
     modal: &YoloModal,
+    hovered: Option<bool>,
     theme: &Theme,
     regions: &ClickRegions,
 ) {
@@ -1037,7 +1059,7 @@ fn draw_yolo_modal(
     };
     let buttons_row = Rect::new(inner.x, inner.y + lines.len() as u16 - 1, inner.width, 1);
     frame.render_widget(Paragraph::new(lines), inner);
-    draw_yolo_modal_buttons(frame, buttons_row, modal.selected, theme, regions);
+    draw_yolo_modal_buttons(frame, buttons_row, modal.selected, hovered, theme, regions);
 }
 
 /// Draws the No and Yolo buttons centered in `row`, and records each one as a
@@ -1046,10 +1068,11 @@ fn draw_yolo_modal_buttons(
     frame: &mut Frame,
     row: Rect,
     selected: bool,
+    hovered: Option<bool>,
     theme: &Theme,
     regions: &ClickRegions,
 ) {
-    let (no, gap, yolo) = yolo_modal_buttons(selected, row.width as usize, theme);
+    let (no, gap, yolo) = yolo_modal_buttons(selected, hovered, row.width as usize, theme);
     let (no_width, gap_width) = (no.width() as u16, gap as u16);
     let total = no_width + gap_width + yolo.width() as u16;
     let mut x = row.x + row.width.saturating_sub(total) / 2;
@@ -1233,8 +1256,10 @@ fn yolo_modal_prompt(action: PendingAction) -> &'static str {
 }
 
 /// The No button, the width of the gap after it, and the Yolo button.
+/// `hovered` names the button under the pointer: `Some(true)` for Yolo.
 fn yolo_modal_buttons(
     selected: bool,
+    hovered: Option<bool>,
     inner_width: usize,
     theme: &Theme,
 ) -> (Line<'static>, usize, Line<'static>) {
@@ -1269,6 +1294,16 @@ fn yolo_modal_buttons(
             Style::new().fg(theme.muted).bg(theme.filter_selected_bg),
         )
     };
+    // The pointer over a button that is not selected brightens its label.
+    let hover = |style: Style, yolo: bool| {
+        if hovered == Some(yolo) && selected != yolo {
+            style.fg(theme.foreground).bold()
+        } else {
+            style
+        }
+    };
+    let no_label_style = hover(no_label_style, false);
+    let yolo_label_style = hover(yolo_label_style, true);
 
     let (no_prefix, no_suffix, gap, yolo_prefix, yolo_suffix) = if inner_width >= 27 {
         ("   No ", "(n)   ", "   ", "  Yolo ", "(y)  ")
@@ -1492,7 +1527,14 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| {
-                draw_yolo_modal(frame, frame.area(), modal, theme, &ClickRegions::default());
+                draw_yolo_modal(
+                    frame,
+                    frame.area(),
+                    modal,
+                    None,
+                    theme,
+                    &ClickRegions::default(),
+                );
             })
             .unwrap();
         terminal.backend().buffer().clone()

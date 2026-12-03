@@ -7,7 +7,7 @@ use crate::query::{Filter, parse_query};
 use crate::search::SearchEngine;
 
 use super::images::AgentImages;
-use super::mouse::{ClickRegions, LastClick};
+use super::mouse::{ClickRegions, ClickTarget, LastClick};
 use super::preview::render_preview_lines;
 use super::text::char_to_byte_idx;
 use super::theme::Theme;
@@ -94,6 +94,12 @@ pub(super) struct AppState {
     /// Clickable areas of the last drawn frame.
     pub(super) click_regions: ClickRegions,
     pub(super) last_click: Option<LastClick>,
+    /// Pointer position from the last mouse move.
+    pub(super) mouse_position: Option<(u16, u16)>,
+    /// Click target under the pointer.
+    pub(super) hover: Option<ClickTarget>,
+    /// Whether the terminal shows the hand pointer.
+    pub(super) pointer_hand: bool,
     pub(super) images: Option<AgentImages>,
     pub(super) theme: Theme,
     search_generation: u64,
@@ -159,6 +165,9 @@ impl AppState {
             modal: None,
             click_regions: ClickRegions::default(),
             last_click: None,
+            mouse_position: None,
+            hover: None,
+            pointer_hand: false,
             images,
             theme,
             search_generation: 0,

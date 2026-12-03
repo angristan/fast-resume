@@ -158,8 +158,11 @@ fn run_loop(
 
         if needs_draw {
             terminal.draw(|frame| draw(frame, state))?;
-            needs_draw = false;
+            // The screen may have changed under a still pointer. Draw again
+            // when that moves a hover highlight.
+            needs_draw = mouse::refresh_hover(state);
         }
+        mouse::sync_pointer(state, &mut io::stdout())?;
 
         let timeout = if state.preview_scrolling() {
             FRAME_INTERVAL.saturating_sub(last_scroll_step.elapsed())
@@ -317,6 +320,13 @@ fn handle_mouse(
                 },
             );
         }
+        MouseEventKind::Moved => {
+            return Ok(if mouse::handle_move(state, mouse.column, mouse.row) {
+                MouseOutcome::Changed
+            } else {
+                MouseOutcome::Ignored
+            });
+        }
         MouseEventKind::ScrollUp => -MOUSE_SCROLL_LINES,
         MouseEventKind::ScrollDown => MOUSE_SCROLL_LINES,
         _ => return Ok(MouseOutcome::Ignored),
@@ -349,6 +359,7 @@ fn install_panic_hook() {
 
 fn restore_terminal_modes() {
     let mut stdout = io::stdout();
+    mouse::reset_pointer(&mut stdout);
     let _ = execute!(
         stdout,
         DisableMouseCapture,
@@ -404,6 +415,7 @@ impl Drop for TerminalSetupGuard {
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+    mouse::reset_pointer(terminal.backend_mut());
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -1812,5 +1824,116 @@ mod tests {
         );
 
         assert!(!state.show_help);
+    }
+    /// Moves the pointer and returns whether the screen needs a redraw.
+    fn move_to(state: &mut AppState, (column, row): (u16, u16)) -> bool {
+        send_mouse(
+            state,
+            mouse(MouseEventKind::Moved, column, row),
+            Rect::new(0, 0, 120, 30),
+        )
+    }
+
+    /// The OSC 22 pointer sequence written for the current hover, if any.
+    fn pointer_output(state: &mut AppState) -> String {
+        let mut out = Vec::new();
+        super::mouse::sync_pointer(state, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn hovering_an_agent_tab_tints_it() {
+        let mut sessions = vibe_sessions(3);
+        sessions.push(session_for_agent("claude-1", "claude", "/tmp/fast-resume"));
+        let mut state = test_state(sessions);
+        let mut terminal = drawn(&state);
+        let tabs = super::layout::app(Rect::new(0, 0, 120, 30), true).filters.y;
+        let tab = position_in_row(&terminal, tabs, "claude");
+        let tint = state.theme.filter_selected_bg;
+        let tinted = |terminal: &TestTerminal| terminal.backend().buffer()[tab].bg == tint;
+        assert!(!tinted(&terminal));
+
+        assert!(move_to(&mut state, tab));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        assert!(tinted(&terminal));
+        let bold = terminal.backend().buffer()[tab].modifier;
+        assert!(
+            !bold.contains(ratatui::style::Modifier::BOLD),
+            "hover looks active"
+        );
+
+        assert!(move_to(&mut state, (0, 0)));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        assert!(!tinted(&terminal));
+    }
+
+    #[test]
+    fn hovering_a_row_tints_it_but_keeps_the_selection_highlight() {
+        let mut state = test_state(vibe_sessions(10));
+        let mut terminal = drawn(&state);
+        let tint = state.theme.filter_selected_bg;
+        let other = position_of(&terminal, &state.visible[2].title);
+        let selected = (other.0, other.1 - 2);
+        let bg = |terminal: &TestTerminal, at: (u16, u16)| terminal.backend().buffer()[at].bg;
+        assert_ne!(bg(&terminal, other), tint);
+
+        assert!(move_to(&mut state, other));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        assert_eq!(bg(&terminal, other), tint);
+        assert_eq!(
+            bg(&terminal, (other.0 - 1, other.1)),
+            tint,
+            "gaps are tinted too"
+        );
+
+        assert!(move_to(&mut state, selected));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        assert_ne!(bg(&terminal, other), tint, "the tint left the old row");
+        assert_eq!(bg(&terminal, selected), state.theme.selected_bg);
+    }
+
+    #[test]
+    fn hovering_the_unselected_yolo_button_brightens_it() {
+        let mut state = test_state(vec![session("a")]);
+        handle_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        let mut terminal = drawn(&state);
+        let yolo = position_of(&terminal, "Yolo (y)");
+        let before = terminal.backend().buffer()[yolo].fg;
+
+        assert!(move_to(&mut state, yolo));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+
+        assert_ne!(terminal.backend().buffer()[yolo].fg, before);
+        assert_eq!(terminal.backend().buffer()[yolo].fg, state.theme.foreground);
+    }
+
+    #[test]
+    fn pointer_shows_a_hand_over_click_targets() {
+        let mut state = test_state(vibe_sessions(10));
+        let terminal = drawn(&state);
+        let row = position_of(&terminal, &state.visible[2].title);
+
+        move_to(&mut state, row);
+        assert_eq!(pointer_output(&mut state), "\x1b]22;pointer\x07");
+        move_to(&mut state, (row.0 + 1, row.1));
+        assert_eq!(pointer_output(&mut state), "", "the shape did not change");
+
+        move_to(&mut state, (0, 0));
+        assert_eq!(pointer_output(&mut state), "\x1b]22;default\x07");
+    }
+
+    #[test]
+    fn pointer_follows_the_screen_under_a_still_mouse() {
+        let mut state = test_state(vec![session("a")]);
+        let terminal = drawn(&state);
+        move_to(&mut state, position_of(&terminal, "▸"));
+        assert_eq!(pointer_output(&mut state), "\x1b]22;pointer\x07");
+
+        // A dialog opens over the row without the mouse moving.
+        handle_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        drawn(&state);
+        super::mouse::refresh_hover(&mut state);
+
+        assert_eq!(pointer_output(&mut state), "\x1b]22;default\x07");
     }
 }

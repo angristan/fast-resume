@@ -3,6 +3,8 @@
 //! matches what is on screen, including rows that move with scrolling.
 
 use std::cell::RefCell;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -27,6 +29,17 @@ pub(super) enum ClickTarget {
     Modal,
     /// Outside the open modal or help. The click closes it.
     Dismiss,
+}
+
+impl ClickTarget {
+    /// Whether a click here does something. These targets draw a hover
+    /// highlight, and the pointer shows a hand over them.
+    fn is_action(self) -> bool {
+        matches!(
+            self,
+            Self::Result(_) | Self::AgentTab(_) | Self::YoloButton { .. }
+        )
+    }
 }
 
 /// The clickable areas of the last drawn frame, in drawing order.
@@ -105,4 +118,56 @@ pub(super) fn handle_click(
         }
     }
     Ok(None)
+}
+
+/// Records the pointer position from a mouse move. Returns whether a hover
+/// highlight changed, so the screen needs a redraw.
+pub(super) fn handle_move(state: &mut AppState, column: u16, row: u16) -> bool {
+    state.mouse_position = Some((column, row));
+    refresh_hover(state)
+}
+
+/// Finds the target under the pointer in the last drawn frame. Call it after
+/// each draw too, because the screen can change under a still pointer.
+/// Returns whether a hover highlight changed.
+pub(super) fn refresh_hover(state: &mut AppState) -> bool {
+    let hover = state
+        .mouse_position
+        .and_then(|(column, row)| state.click_regions.target_at(column, row));
+    let previous = std::mem::replace(&mut state.hover, hover);
+    previous != hover
+        && (previous.is_some_and(ClickTarget::is_action)
+            || hover.is_some_and(ClickTarget::is_action))
+}
+
+/// Set once fast-resume shows a hand pointer, so exit can restore the
+/// terminal's default pointer, including after a panic.
+static POINTER_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Shows a hand pointer over click targets and the default pointer elsewhere.
+/// It writes an OSC 22 sequence only when the shape changes. Terminals without
+/// OSC 22 support ignore it.
+pub(super) fn sync_pointer(state: &mut AppState, out: &mut impl Write) -> io::Result<()> {
+    let hand = state.hover.is_some_and(ClickTarget::is_action);
+    if hand == state.pointer_hand {
+        return Ok(());
+    }
+    state.pointer_hand = hand;
+    if hand {
+        POINTER_CHANGED.store(true, Ordering::Relaxed);
+    }
+    write!(
+        out,
+        "\x1b]22;{}\x07",
+        if hand { "pointer" } else { "default" }
+    )?;
+    out.flush()
+}
+
+/// Restores the terminal's default pointer if fast-resume changed it.
+pub(super) fn reset_pointer(out: &mut impl Write) {
+    if POINTER_CHANGED.swap(false, Ordering::Relaxed) {
+        let _ = write!(out, "\x1b]22;default\x07");
+        let _ = out.flush();
+    }
 }

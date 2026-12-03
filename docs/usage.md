@@ -213,6 +213,8 @@ When the system clipboard is unavailable, for example over SSH, `Ctrl+Y` asks th
 | Click outside the yolo confirmation | Cancel it |
 | Click anywhere while help is open | Close help |
 
+Result rows, agent tabs, and dialog buttons highlight under the pointer: a row or tab gets a tinted background, and a dialog button gets brighter text. In terminals that support OSC 22 pointer shapes, such as Kitty, the pointer also turns into a hand over anything clickable.
+
 Because fast-resume captures the mouse, dragging does not select text. Hold `Shift` while dragging to select text with the terminal; iTerm2 uses `Option` instead.
 
 ### Yolo confirmation
