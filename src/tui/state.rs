@@ -73,6 +73,8 @@ pub(super) struct AppState {
     pub(super) query: String,
     pub(super) cursor: usize,
     pub(super) selected: usize,
+    /// First result row the list showed in the last drawn frame.
+    pub(super) results_offset: Cell<usize>,
     /// Offset the preview shows. It eases toward `preview_scroll_target`.
     pub(super) preview_scroll: u16,
     pub(super) preview_scroll_target: u16,
@@ -136,6 +138,7 @@ impl AppState {
             cursor: query.chars().count(),
             query,
             selected: 0,
+            results_offset: Cell::new(0),
             preview_scroll: 0,
             preview_scroll_target: 0,
             preview_scroll_limit: Cell::new(u16::MAX),
