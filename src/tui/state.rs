@@ -63,6 +63,7 @@ struct PreviewCache {
     session_id: String,
     mtime: f64,
     query: String,
+    newest_first: bool,
     lines: Vec<ratatui::text::Line<'static>>,
 }
 
@@ -84,6 +85,7 @@ pub(super) struct AppState {
     pub(super) refresh_status: String,
     pub(super) last_search_ms: f64,
     pub(super) show_preview: bool,
+    pub(super) preview_newest_first: bool,
     pub(super) show_help: bool,
     pub(super) modal: Option<YoloModal>,
     pub(super) images: Option<AgentImages>,
@@ -97,22 +99,25 @@ pub(super) struct AppState {
 
 impl AppState {
     /// Rendering the preview lowercases and highlights the full session
-    /// content, so the result is cached per (session, mtime, query) instead
-    /// of being recomputed on every frame while the user types.
+    /// content, so the result is cached per (session, mtime, query, order)
+    /// instead of being recomputed on every frame while the user types.
     pub(super) fn preview_lines(&self, session: &Session) -> Vec<ratatui::text::Line<'static>> {
         let mut cache = self.preview_cache.borrow_mut();
         if let Some(cached) = cache.as_ref()
             && cached.session_id == session.id
             && cached.mtime == session.mtime
             && cached.query == self.query
+            && cached.newest_first == self.preview_newest_first
         {
             return cached.lines.clone();
         }
-        let lines = render_preview_lines(session, &self.query, &self.theme);
+        let lines =
+            render_preview_lines(session, &self.query, self.preview_newest_first, &self.theme);
         *cache = Some(PreviewCache {
             session_id: session.id.clone(),
             mtime: session.mtime,
             query: self.query.clone(),
+            newest_first: self.preview_newest_first,
             lines: lines.clone(),
         });
         lines
@@ -145,6 +150,7 @@ impl AppState {
             refresh_status: "refreshing session stores".to_string(),
             last_search_ms: 0.0,
             show_preview: true,
+            preview_newest_first: false,
             show_help: false,
             modal: None,
             images,
@@ -334,6 +340,11 @@ impl AppState {
     /// pane.
     pub(super) fn set_preview_scroll_limit(&self, limit: u16) {
         self.preview_scroll_limit.set(limit);
+    }
+
+    pub(super) fn toggle_preview_order(&mut self) {
+        self.preview_newest_first = !self.preview_newest_first;
+        self.preview_scroll = 0;
     }
 
     pub(super) fn active_agent_filter(&self) -> Option<String> {

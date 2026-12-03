@@ -9,9 +9,10 @@ use super::theme::Theme;
 pub(super) fn render_preview_lines(
     session: &Session,
     query: &str,
+    newest_first: bool,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
-    let snippet = preview_snippet(session, query);
+    let snippet = preview_snippet(session, query, newest_first);
     let agent = AGENTS.get(session.agent.as_str());
     let agent_label = agent.map(|agent| agent.badge).unwrap_or(&session.agent);
     let agent_color = agent
@@ -32,48 +33,124 @@ pub(super) fn render_preview_lines(
     lines
 }
 
-fn preview_snippet(session: &Session, query: &str) -> String {
-    if query.trim().is_empty() {
-        return truncate_chars(&session.content, 6_000);
-    }
+const PREVIEW_CHARS: usize = 6_000;
+const MATCH_CONTEXT_CHARS: usize = 220;
+const MATCH_WINDOW_CHARS: usize = 5_000;
 
-    let terms = preview_terms(query);
-    if terms.is_empty() {
-        return truncate_chars(&session.content, 6_000);
-    }
+/// Selects the part of the conversation to preview. Oldest first shows the
+/// start of the session, or the text after the first query match. Newest
+/// first shows the end, or the text before the last match, with the messages
+/// in reverse order.
+fn preview_snippet(session: &Session, query: &str, newest_first: bool) -> String {
+    let content = session.content.as_str();
+    let len = content.len();
+    let (start, end) = match query_match(content, &preview_terms(query), newest_first) {
+        Some((pos, term_len)) if newest_first => (
+            chars_before(content, pos, MATCH_WINDOW_CHARS),
+            chars_after(content, pos + term_len, MATCH_CONTEXT_CHARS),
+        ),
+        Some((pos, _)) => (
+            chars_before(content, pos, MATCH_CONTEXT_CHARS),
+            chars_after(content, pos, MATCH_WINDOW_CHARS),
+        ),
+        None if newest_first => (chars_before(content, len, PREVIEW_CHARS), len),
+        None => (0, chars_after(content, 0, PREVIEW_CHARS)),
+    };
+    let window = &content[start..end];
 
-    let content_lc = session.content.to_ascii_lowercase();
-    let mut best = None;
-    for term in &terms {
-        if let Some(pos) = content_lc.find(term.as_str()) {
-            best = Some(best.map_or(pos, |current: usize| current.min(pos)));
-        }
-    }
-
-    if let Some(pos) = best {
-        let start = session.content[..pos]
-            .char_indices()
-            .rev()
-            .nth(220)
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
-        let end = session.content[pos..]
-            .char_indices()
-            .nth(5_000)
-            .map(|(idx, _)| pos + idx)
-            .unwrap_or(session.content.len());
+    if !newest_first {
         let mut snippet = String::new();
         if start > 0 {
             snippet.push_str("...\n");
         }
-        snippet.push_str(&session.content[start..end]);
-        if end < session.content.len() {
+        snippet.push_str(window);
+        if end < len {
             snippet.push_str("\n...");
         }
-        snippet
-    } else {
-        truncate_chars(&session.content, 6_000)
+        return snippet;
     }
+
+    // Markers stay separate paragraphs so they do not hide the role prefix of
+    // the message next to them.
+    let mut parts = Vec::new();
+    if end < len {
+        parts.push("...");
+    }
+    parts.extend(messages(window).into_iter().rev());
+    if start > 0 {
+        parts.push("...");
+    }
+    parts.join("\n\n")
+}
+
+/// Returns the byte position and length of the first query match, or of the
+/// last match when the preview shows newest messages first.
+fn query_match(content: &str, terms: &[String], newest_first: bool) -> Option<(usize, usize)> {
+    if terms.is_empty() {
+        return None;
+    }
+    let content_lc = content.to_ascii_lowercase();
+    let matches = terms.iter().filter_map(|term| {
+        let pos = if newest_first {
+            content_lc.rfind(term.as_str())
+        } else {
+            content_lc.find(term.as_str())
+        };
+        pos.map(|pos| (pos, term.len()))
+    });
+    if newest_first {
+        matches.max_by_key(|(pos, _)| *pos)
+    } else {
+        matches.min_by_key(|(pos, _)| *pos)
+    }
+}
+
+fn chars_before(text: &str, pos: usize, count: usize) -> usize {
+    text[..pos]
+        .char_indices()
+        .rev()
+        .nth(count.saturating_sub(1))
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn chars_after(text: &str, pos: usize, count: usize) -> usize {
+    text[pos..]
+        .char_indices()
+        .nth(count)
+        .map_or(text.len(), |(idx, _)| pos + idx)
+}
+
+/// Splits conversation text into messages. Adapters join messages with blank
+/// lines and prefix only a message's first line with its role, so a paragraph
+/// without a role prefix continues the previous message. A user prompt always
+/// starts a message; an indented paragraph inside an open code fence does not.
+fn messages(text: &str) -> Vec<&str> {
+    let mut messages = Vec::new();
+    let mut message_start = 0;
+    let mut paragraph_start = 0;
+    let mut in_code = false;
+    for paragraph in text.split("\n\n") {
+        let starts_message = match preview_role(paragraph) {
+            PreviewRole::User => true,
+            PreviewRole::Assistant => !in_code,
+            PreviewRole::Other => false,
+        };
+        if starts_message {
+            if paragraph_start > message_start {
+                messages.push(&text[message_start..paragraph_start - 2]);
+            }
+            message_start = paragraph_start;
+            in_code = false;
+        }
+        let fences = paragraph
+            .lines()
+            .filter(|line| code_fence_language(line).is_some())
+            .count();
+        in_code ^= fences % 2 == 1;
+        paragraph_start += paragraph.len() + 2;
+    }
+    messages.push(&text[message_start..]);
+    messages
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,15 +557,6 @@ fn is_search_filter_token(token: &str) -> bool {
         .any(|prefix| token.starts_with(prefix))
 }
 
-fn truncate_chars(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        return value.to_string();
-    }
-    let mut out: String = value.chars().take(max).collect();
-    out.push_str("\n...");
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::Local;
@@ -528,7 +596,7 @@ mod tests {
         );
 
         let theme = Theme::dark();
-        let lines = render_preview_lines(&session, "", &theme);
+        let lines = render_preview_lines(&session, "", false, &theme);
         let rendered = rendered_text(&lines);
 
         assert!(rendered.contains("» show rust"));
@@ -557,7 +625,7 @@ mod tests {
         let session = session_with_content("» inspect\n\n  ```rust\nfn main() {}\n```");
 
         let theme = Theme::dark();
-        let lines = render_preview_lines(&session, "agent:codex main", &theme);
+        let lines = render_preview_lines(&session, "agent:codex main", false, &theme);
 
         let highlighted = lines
             .iter()
@@ -579,7 +647,7 @@ mod tests {
         let session = session_with_content("  readable assistant response");
         let theme = Theme::light();
 
-        let lines = render_preview_lines(&session, "", &theme);
+        let lines = render_preview_lines(&session, "", false, &theme);
         let response = lines
             .iter()
             .flat_map(|line| line.spans.iter())
@@ -587,5 +655,80 @@ mod tests {
             .expect("assistant response is rendered");
 
         assert_eq!(response.style.fg, Some(Color::Reset));
+    }
+
+    fn assert_in_order(rendered: &str, parts: &[&str]) {
+        let positions: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                rendered
+                    .find(part)
+                    .unwrap_or_else(|| panic!("{part:?} missing from:\n{rendered}"))
+            })
+            .collect();
+        assert!(
+            positions.is_sorted(),
+            "expected {parts:?} in order in:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn newest_first_reverses_messages_but_keeps_each_message_intact() {
+        let session = session_with_content(
+            "» first question\n\n  first answer\n\nsecond paragraph\n\n» second question\n\n  ```python\ndef run():\n\n    return 1\n```",
+        );
+        let theme = Theme::dark();
+
+        let rendered = rendered_text(&render_preview_lines(&session, "", true, &theme));
+
+        assert_in_order(
+            &rendered,
+            &[
+                "def run():",
+                "return 1",
+                "second question",
+                "first answer",
+                "second paragraph",
+                "first question",
+            ],
+        );
+        assert!(rendered.starts_with("codex ```python"));
+        assert!(!rendered.contains("..."));
+    }
+
+    #[test]
+    fn newest_first_shows_the_end_of_long_sessions() {
+        let filler = vec!["  filler reply"; 600].join("\n\n");
+        let session = session_with_content(&format!(
+            "» oldest prompt\n\n{filler}\n\n» latest prompt\n\n  latest reply"
+        ));
+        let theme = Theme::dark();
+
+        let oldest = rendered_text(&render_preview_lines(&session, "", false, &theme));
+        assert!(oldest.starts_with("» oldest prompt"));
+        assert!(!oldest.contains("latest reply"));
+
+        let newest = rendered_text(&render_preview_lines(&session, "", true, &theme));
+        assert_in_order(&newest, &["latest reply", "latest prompt", "filler reply"]);
+        assert!(newest.starts_with("codex latest reply"));
+        assert!(newest.ends_with("..."));
+        assert!(!newest.contains("oldest prompt"));
+    }
+
+    #[test]
+    fn newest_first_query_preview_anchors_on_the_last_match() {
+        let filler = vec!["  filler reply"; 600].join("\n\n");
+        let session = session_with_content(&format!(
+            "» early needle\n\n{filler}\n\n» late needle\n\n  done"
+        ));
+        let theme = Theme::dark();
+
+        let oldest = rendered_text(&render_preview_lines(&session, "needle", false, &theme));
+        assert!(oldest.contains("early needle"));
+        assert!(!oldest.contains("late needle"));
+
+        let newest = rendered_text(&render_preview_lines(&session, "needle", true, &theme));
+        assert_in_order(&newest, &["done", "late needle", "filler reply"]);
+        assert!(!newest.contains("early needle"));
     }
 }
