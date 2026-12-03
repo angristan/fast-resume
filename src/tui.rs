@@ -110,6 +110,7 @@ fn run_loop(
 ) -> Result<TuiExit> {
     let (search_tx, search_rx) = spawn_search_worker(state.engine.clone());
     let mut needs_draw = true;
+    let mut last_scroll_step = Instant::now();
     loop {
         let mut latest_scan_message = None;
         while let Ok(message) = scan_rx.try_recv() {
@@ -147,37 +148,78 @@ fn run_loop(
             needs_draw = true;
         }
 
+        if state.preview_scrolling() && last_scroll_step.elapsed() >= FRAME_INTERVAL {
+            state.step_preview_scroll();
+            last_scroll_step = Instant::now();
+            needs_draw = true;
+        }
+
         if needs_draw {
             terminal.draw(|frame| draw(frame, state))?;
             needs_draw = false;
         }
 
-        if event::poll(Duration::from_millis(24))? {
-            match event::read()? {
-                // Terminals using the Kitty keyboard protocol also emit
-                // Release/Repeat events; acting on them doubles keystrokes.
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if let Some(exit) = handle_key(state, key)? {
-                        return Ok(exit);
-                    }
-                    start_search_if_requested(state, &search_tx);
-                    needs_draw = true;
-                }
-                Event::Resize(_, _) => {
-                    terminal.autoresize()?;
-                    needs_draw = true;
-                }
-                Event::Mouse(mouse) => {
-                    let size = terminal.size()?;
-                    let area = Rect::new(0, 0, size.width, size.height);
-                    if handle_mouse(state, mouse, area) {
-                        needs_draw = true;
-                    }
-                }
-                _ => {}
+        let timeout = if state.preview_scrolling() {
+            FRAME_INTERVAL.saturating_sub(last_scroll_step.elapsed())
+        } else {
+            IDLE_POLL_INTERVAL
+        };
+        if !event::poll(timeout)? {
+            continue;
+        }
+        // Handle every queued event before the next draw, so a burst of
+        // trackpad scroll events costs one frame instead of one per event.
+        // The time bound keeps a stream of events from delaying the frame.
+        let batch_start = Instant::now();
+        loop {
+            if let Some(exit) =
+                handle_event(terminal, state, event::read()?, &search_tx, &mut needs_draw)?
+            {
+                return Ok(exit);
+            }
+            if batch_start.elapsed() >= FRAME_INTERVAL || !event::poll(Duration::ZERO)? {
+                break;
             }
         }
     }
+}
+
+/// Time between animation frames while the preview glides to a new offset.
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// How long the loop waits for input when nothing animates.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(24);
+
+fn handle_event(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &mut AppState,
+    event: Event,
+    search_tx: &Sender<SearchRequest>,
+    needs_draw: &mut bool,
+) -> Result<Option<TuiExit>> {
+    match event {
+        // Terminals using the Kitty keyboard protocol also emit
+        // Release/Repeat events; acting on them doubles keystrokes.
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            if let Some(exit) = handle_key(state, key)? {
+                return Ok(Some(exit));
+            }
+            start_search_if_requested(state, search_tx);
+            *needs_draw = true;
+        }
+        Event::Resize(_, _) => {
+            terminal.autoresize()?;
+            *needs_draw = true;
+        }
+        Event::Mouse(mouse) => {
+            let size = terminal.size()?;
+            let area = Rect::new(0, 0, size.width, size.height);
+            if handle_mouse(state, mouse, area) {
+                *needs_draw = true;
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
 }
 
 struct SearchResult {
@@ -586,16 +628,17 @@ mod tests {
     fn alt_plus_and_minus_scroll_preview() {
         let mut state = test_state(Vec::new());
         state.preview_scroll = 3;
+        state.preview_scroll_target = 3;
 
         handle_key(
             &mut state,
             key(KeyCode::Char('+'), KeyModifiers::ALT | KeyModifiers::SHIFT),
         )
         .unwrap();
-        assert_eq!(state.preview_scroll, 0);
+        assert_eq!(state.preview_scroll_target, 0);
 
         handle_key(&mut state, key(KeyCode::Char('-'), KeyModifiers::ALT)).unwrap();
-        assert_eq!(state.preview_scroll, 3);
+        assert_eq!(state.preview_scroll_target, 3);
         assert!(state.query.is_empty());
     }
 
@@ -769,38 +812,141 @@ mod tests {
         ));
 
         assert_eq!(state.selected, 0);
-        assert_eq!(state.preview_scroll, 3);
+        assert_eq!(state.preview_scroll_target, 3);
+    }
+
+    type TestTerminal = ratatui::Terminal<ratatui::backend::TestBackend>;
+
+    fn long_session(messages: usize) -> Session {
+        let mut long = session("long");
+        long.content = (1..=messages)
+            .map(|n| format!("» line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        long
+    }
+
+    fn drawn(state: &AppState) -> TestTerminal {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| super::draw(frame, state)).unwrap();
+        terminal
+    }
+
+    fn screen(terminal: &TestTerminal) -> String {
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    }
+
+    /// Runs animation frames until the preview reaches its scroll target.
+    fn settle_preview_scroll(state: &mut AppState) -> usize {
+        let mut frames = 0;
+        while state.preview_scrolling() {
+            state.step_preview_scroll();
+            frames += 1;
+            assert!(frames < 100, "preview scroll never settled");
+        }
+        frames
+    }
+
+    /// Rows of the screen's last column that show the preview's scroll thumb.
+    fn scroll_thumb_rows(terminal: &TestTerminal) -> Vec<u16> {
+        let buffer = terminal.backend().buffer();
+        let x = buffer.area.right() - 1;
+        (0..buffer.area.height)
+            .filter(|&y| buffer[(x, y)].symbol() == "┃")
+            .collect()
+    }
+
+    /// The first and last text rows beside the preview's right border.
+    fn preview_text_rows(terminal: &TestTerminal) -> (u16, u16) {
+        let buffer = terminal.backend().buffer();
+        let x = buffer.area.right() - 1;
+        let row_of = |symbol: &str| {
+            (0..buffer.area.height)
+                .rev()
+                .find(|&y| buffer[(x, y)].symbol() == symbol)
+                .unwrap()
+        };
+        (row_of("╮") + 1, row_of("╯") - 1)
     }
 
     #[test]
     fn preview_scroll_stops_at_the_last_line() {
-        let mut long = session("long");
-        long.content = (1..=40)
-            .map(|n| format!("» line {n}"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let mut state = test_state(vec![long]);
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
-        let screen = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| {
-            let buffer = terminal.backend().buffer();
-            buffer
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect::<String>()
-        };
-        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        let mut state = test_state(vec![long_session(40)]);
+        let mut terminal = drawn(&state);
 
         for _ in 0..100 {
             state.scroll_preview(3);
         }
+        settle_preview_scroll(&mut state);
         terminal.draw(|frame| super::draw(frame, &state)).unwrap();
         assert!(screen(&terminal).contains("line 40"));
 
         let bottom = state.preview_scroll;
         state.scroll_preview(-3);
-        assert_eq!(state.preview_scroll, bottom - 3);
+        assert_eq!(state.preview_scroll_target, bottom - 3);
+    }
+
+    #[test]
+    fn preview_scroll_glides_to_its_target() {
+        let mut state = test_state(vec![long_session(40)]);
+        drawn(&state);
+
+        state.scroll_preview(12);
+        assert_eq!(state.preview_scroll, 0, "scrolling waits for a frame");
+        state.step_preview_scroll();
+        let first = state.preview_scroll;
+        assert!(0 < first && first < 12, "first frame moved to {first}");
+        let frames = 1 + settle_preview_scroll(&mut state);
+        assert_eq!(state.preview_scroll, 12);
+        assert!(frames <= 10, "glide took {frames} frames");
+
+        state.scroll_preview(-12);
+        settle_preview_scroll(&mut state);
+        assert_eq!(state.preview_scroll, 0);
+    }
+
+    #[test]
+    fn selecting_another_session_shows_its_top_at_once() {
+        let mut state = test_state(vec![long_session(40), long_session(40)]);
+        drawn(&state);
+        state.scroll_preview(12);
+        state.step_preview_scroll();
+
+        state.move_selection(1);
+
+        assert_eq!(state.preview_scroll, 0);
+        assert!(!state.preview_scrolling());
+    }
+
+    #[test]
+    fn preview_scrollbar_follows_the_offset() {
+        let mut state = test_state(vec![long_session(40)]);
+        let mut terminal = drawn(&state);
+        let (first_row, last_row) = preview_text_rows(&terminal);
+
+        let top = scroll_thumb_rows(&terminal);
+        assert_eq!(top.first(), Some(&first_row));
+        assert!(top.last() < Some(&last_row));
+
+        state.scroll_preview(isize::MAX);
+        settle_preview_scroll(&mut state);
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        let bottom = scroll_thumb_rows(&terminal);
+        assert_eq!(bottom.last(), Some(&last_row));
+        assert!(bottom.first() > Some(&first_row));
+    }
+
+    #[test]
+    fn preview_scrollbar_is_hidden_when_the_text_fits() {
+        let state = test_state(vec![long_session(2)]);
+
+        assert!(scroll_thumb_rows(&drawn(&state)).is_empty());
     }
 
     #[test]

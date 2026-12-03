@@ -137,7 +137,7 @@ Keystroke ──► redraw input ──► search worker ──► Tantivy
 - **Reload path:** refresh the Tantivy reader and re-run the active query.
 - **Failure path:** keep the current results and show the error instead of presenting an empty successful search.
 
-The preview renders roles and code blocks, highlights query terms, and scrolls independently from the result list. Agent artwork uses the terminal's supported image protocol and compensates for terminal cell geometry.
+The preview renders roles and code blocks, highlights query terms, and scrolls independently from the result list. Scrolling stops when the last line reaches the bottom of the pane, and a scroll thumb on the pane's right border shows the position. Each scroll step moves a target offset. The shown offset then glides there over a few 16 ms frames, covering 30% of the remaining distance per frame. The event loop handles all queued input before it draws, so a burst of trackpad events costs one frame. Agent artwork uses the terminal's supported image protocol and compensates for terminal cell geometry.
 
 ## Resume handoff
 
