@@ -1,4 +1,4 @@
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::prelude::Frame;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -13,6 +13,7 @@ use crate::config::{AGENTS, VERSION};
 use crate::model::Session;
 
 use super::layout::{self, MainLayout};
+use super::mouse::{ClickRegions, ClickTarget};
 use super::state::{AppState, PendingAction, YoloModal};
 use super::text::{
     age_style, display_width_until, line_width, search_query_spans, shell_quote, time_ago, truncate,
@@ -22,6 +23,7 @@ const SEARCH_PLACEHOLDER: &str = "Search titles, messages, paths. Try agent:clau
 
 pub(super) fn draw(frame: &mut Frame, state: &AppState) {
     let area = frame.area();
+    state.click_regions.clear();
     let layout = layout::app(area, state.show_preview);
 
     draw_header(frame, layout.header, state);
@@ -31,9 +33,20 @@ pub(super) fn draw(frame: &mut Frame, state: &AppState) {
     draw_footer(frame, layout.footer, state);
 
     if state.show_help {
-        draw_help_modal(frame, area, &state.theme);
+        draw_help_modal(frame, area, &state.theme, &state.click_regions);
     } else if let Some(modal) = &state.modal {
-        draw_yolo_modal(frame, area, modal, &state.theme);
+        let hovered = match state.hover {
+            Some(ClickTarget::YoloButton { yolo }) => Some(yolo),
+            _ => None,
+        };
+        draw_yolo_modal(
+            frame,
+            area,
+            modal,
+            hovered,
+            &state.theme,
+            &state.click_regions,
+        );
     }
 }
 
@@ -185,18 +198,27 @@ fn draw_filters(frame: &mut Frame, area: Rect, state: &AppState) {
         .collect();
     let filter_layout = plan_filter_layout(area.width, &tabs, state.all_agent_filter_active());
     let mut x = area.x;
+    let tab_area = |from: u16, to: u16| {
+        let to = to.min(area.right());
+        Rect::new(from, area.y, to.saturating_sub(from), 1)
+    };
     if filter_layout.show_all {
-        x = draw_filter_tab(
+        let next = draw_filter_tab(
             frame,
             area,
             x,
             "All",
             None,
             state.all_agent_filter_active(),
+            state.hover == Some(ClickTarget::AgentTab(None)),
             state.theme.foreground,
             None,
             &state.theme,
         );
+        state
+            .click_regions
+            .add(tab_area(x, next), ClickTarget::AgentTab(None));
+        x = next;
     }
     for (index, (agent, _)) in available_agents.iter().enumerate() {
         if !filter_layout.visible_agents.contains(&index) {
@@ -219,17 +241,22 @@ fn draw_filters(frame: &mut Frame, area: Rect, state: &AppState) {
         } else {
             ""
         };
-        x = draw_filter_tab(
+        let next = draw_filter_tab(
             frame,
             area,
             x,
             label,
             count,
             active,
+            state.hover == Some(ClickTarget::AgentTab(Some(*agent))),
             state.theme.agent_color(config),
             icon,
             &state.theme,
         );
+        state
+            .click_regions
+            .add(tab_area(x, next), ClickTarget::AgentTab(Some(*agent)));
+        x = next;
     }
 }
 
@@ -369,6 +396,7 @@ fn draw_filter_tab(
     label: &str,
     count: Option<usize>,
     active: bool,
+    hovered: bool,
     color: Color,
     icon: Option<&Protocol>,
     theme: &Theme,
@@ -381,23 +409,20 @@ fn draw_filter_tab(
         return x.saturating_add(tab_width);
     }
 
-    let background_style = if active {
+    // The active tab and the tab under the pointer share the tinted
+    // background. Only the active tab gets the bar and bold label.
+    let background_style = if active || hovered {
         Style::new().bg(theme.filter_selected_bg)
     } else {
         Style::new()
     };
     let label_style = if active {
-        Style::new()
-            .fg(color)
-            .bg(theme.filter_selected_bg)
-            .add_modifier(Modifier::BOLD)
+        background_style.fg(color).add_modifier(Modifier::BOLD)
     } else {
-        Style::new().fg(color)
+        background_style.fg(color)
     };
-    let count_style = if active {
-        Style::new()
-            .fg(theme.secondary)
-            .bg(theme.filter_selected_bg)
+    let count_style = if active || hovered {
+        background_style.fg(theme.secondary)
     } else {
         Style::new().fg(theme.muted)
     };
@@ -503,8 +528,19 @@ fn draw_results(frame: &mut Frame, area: Rect, state: &AppState) {
 
     for (screen_row, session) in state.visible[start..end].iter().enumerate() {
         let row_y = rows_area.y + screen_row as u16;
-        let selected = start + screen_row == state.selected;
-        draw_result_row(frame, rows_area, row_y, columns, session, selected, state);
+        draw_result_row(
+            frame,
+            rows_area,
+            row_y,
+            columns,
+            session,
+            start + screen_row,
+            state,
+        );
+        state.click_regions.add(
+            Rect::new(rows_area.x, row_y, rows_area.width, 1),
+            ClickTarget::Result(start + screen_row),
+        );
     }
 
     let max_offset = state.visible.len().saturating_sub(max_rows);
@@ -626,13 +662,16 @@ fn draw_result_row(
     row_y: u16,
     columns: ResultColumns,
     session: &Session,
-    selected: bool,
+    index: usize,
     state: &AppState,
 ) {
+    let selected = index == state.selected;
     let row_style = if selected {
         Style::new()
             .bg(state.theme.selected_bg)
             .fg(state.theme.selected_fg)
+    } else if state.hover == Some(ClickTarget::Result(index)) {
+        Style::new().bg(state.theme.filter_selected_bg)
     } else {
         Style::new()
     };
@@ -904,8 +943,9 @@ fn footer_line(status: &str, width: u16, theme: &Theme) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let popup = centered_rect(68, 23, area);
+fn draw_help_modal(frame: &mut Frame, area: Rect, theme: &Theme, regions: &ClickRegions) {
+    regions.add(area, ClickTarget::Dismiss);
+    let popup = centered_rect(68, 24, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -934,19 +974,29 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::raw("  Ctrl+P                      Toggle preview"),
         Line::raw("  Alt++ / Alt+-               Scroll preview"),
         Line::raw("  Mouse wheel                 Scroll under pointer"),
+        Line::raw("  Click / double-click        Select / resume session"),
         Line::raw("  Esc / Ctrl+C                Quit"),
         Line::raw(""),
         Line::styled(
-            "F1 or Esc closes this help",
+            "F1, Esc, or a click closes this help",
             Style::new().fg(theme.muted).italic(),
         ),
     ];
     frame.render_widget(Paragraph::new(text), inner);
 }
 
-fn draw_yolo_modal(frame: &mut Frame, area: Rect, modal: &YoloModal, theme: &Theme) {
+fn draw_yolo_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: &YoloModal,
+    hovered: Option<bool>,
+    theme: &Theme,
+    regions: &ClickRegions,
+) {
     let popup = centered_rect(74, 10, area);
     frame.render_widget(Clear, popup);
+    regions.add(area, ClickTarget::Dismiss);
+    regions.add(popup, ClickTarget::Modal);
 
     let h_pad = if popup.width >= 30 {
         2
@@ -982,7 +1032,9 @@ fn draw_yolo_modal(frame: &mut Frame, area: Rect, modal: &YoloModal, theme: &The
         Style::new().fg(theme.secondary),
     ));
     let command_line = yolo_modal_command_line(modal, inner_width, theme);
-    let buttons_line = yolo_modal_buttons_line(modal.selected, inner_width, theme);
+    // The buttons are drawn separately below, so their click areas match
+    // what is on screen. Their row stays empty here.
+    let buttons_line = Line::raw("");
 
     let lines = match inner.height {
         0..=1 => vec![buttons_line],
@@ -1005,7 +1057,32 @@ fn draw_yolo_modal(frame: &mut Frame, area: Rect, modal: &YoloModal, theme: &The
             buttons_line,
         ],
     };
+    let buttons_row = Rect::new(inner.x, inner.y + lines.len() as u16 - 1, inner.width, 1);
     frame.render_widget(Paragraph::new(lines), inner);
+    draw_yolo_modal_buttons(frame, buttons_row, modal.selected, hovered, theme, regions);
+}
+
+/// Draws the No and Yolo buttons centered in `row`, and records each one as a
+/// click area.
+fn draw_yolo_modal_buttons(
+    frame: &mut Frame,
+    row: Rect,
+    selected: bool,
+    hovered: Option<bool>,
+    theme: &Theme,
+    regions: &ClickRegions,
+) {
+    let (no, gap, yolo) = yolo_modal_buttons(selected, hovered, row.width as usize, theme);
+    let (no_width, gap_width) = (no.width() as u16, gap as u16);
+    let total = no_width + gap_width + yolo.width() as u16;
+    let mut x = row.x + row.width.saturating_sub(total) / 2;
+    for (button, is_yolo) in [(no, false), (yolo, true)] {
+        let width = button.width() as u16;
+        let area = Rect::new(x, row.y, width, 1).intersection(row);
+        frame.render_widget(Paragraph::new(button), area);
+        regions.add(area, ClickTarget::YoloButton { yolo: is_yolo });
+        x = x.saturating_add(width + gap_width);
+    }
 }
 
 fn yolo_modal_title(modal: &YoloModal, theme: &Theme) -> Line<'static> {
@@ -1178,7 +1255,14 @@ fn yolo_modal_prompt(action: PendingAction) -> &'static str {
     }
 }
 
-fn yolo_modal_buttons_line(selected: bool, inner_width: usize, theme: &Theme) -> Line<'static> {
+/// The No button, the width of the gap after it, and the Yolo button.
+/// `hovered` names the button under the pointer: `Some(true)` for Yolo.
+fn yolo_modal_buttons(
+    selected: bool,
+    hovered: Option<bool>,
+    inner_width: usize,
+    theme: &Theme,
+) -> (Line<'static>, usize, Line<'static>) {
     let accent_selected_fg = if theme.is_light {
         Color::White
     } else {
@@ -1210,6 +1294,16 @@ fn yolo_modal_buttons_line(selected: bool, inner_width: usize, theme: &Theme) ->
             Style::new().fg(theme.muted).bg(theme.filter_selected_bg),
         )
     };
+    // The pointer over a button that is not selected brightens its label.
+    let hover = |style: Style, yolo: bool| {
+        if hovered == Some(yolo) && selected != yolo {
+            style.fg(theme.foreground).bold()
+        } else {
+            style
+        }
+    };
+    let no_label_style = hover(no_label_style, false);
+    let yolo_label_style = hover(yolo_label_style, true);
 
     let (no_prefix, no_suffix, gap, yolo_prefix, yolo_suffix) = if inner_width >= 27 {
         ("   No ", "(n)   ", "   ", "  Yolo ", "(y)  ")
@@ -1219,14 +1313,17 @@ fn yolo_modal_buttons_line(selected: bool, inner_width: usize, theme: &Theme) ->
         (" No", " ", " ", " Yolo", " ")
     };
 
-    Line::from(vec![
-        Span::styled(no_prefix, no_label_style),
-        Span::styled(no_suffix, no_hint_style),
-        Span::raw(gap),
-        Span::styled(yolo_prefix, yolo_label_style),
-        Span::styled(yolo_suffix, yolo_hint_style),
-    ])
-    .alignment(Alignment::Center)
+    (
+        Line::from(vec![
+            Span::styled(no_prefix, no_label_style),
+            Span::styled(no_suffix, no_hint_style),
+        ]),
+        gap.width(),
+        Line::from(vec![
+            Span::styled(yolo_prefix, yolo_label_style),
+            Span::styled(yolo_suffix, yolo_hint_style),
+        ]),
+    )
 }
 
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
@@ -1429,7 +1526,16 @@ mod tests {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| draw_yolo_modal(frame, frame.area(), modal, theme))
+            .draw(|frame| {
+                draw_yolo_modal(
+                    frame,
+                    frame.area(),
+                    modal,
+                    None,
+                    theme,
+                    &ClickRegions::default(),
+                );
+            })
             .unwrap();
         terminal.backend().buffer().clone()
     }

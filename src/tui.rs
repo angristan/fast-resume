@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEvent, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -24,6 +25,7 @@ use crate::search::SearchEngine;
 mod images;
 mod input;
 mod layout;
+mod mouse;
 mod preview;
 mod render;
 mod state;
@@ -156,8 +158,11 @@ fn run_loop(
 
         if needs_draw {
             terminal.draw(|frame| draw(frame, state))?;
-            needs_draw = false;
+            // The screen may have changed under a still pointer. Draw again
+            // when that moves a hover highlight.
+            needs_draw = mouse::refresh_hover(state);
         }
+        mouse::sync_pointer(state, &mut io::stdout())?;
 
         let timeout = if state.preview_scrolling() {
             FRAME_INTERVAL.saturating_sub(last_scroll_step.elapsed())
@@ -213,8 +218,13 @@ fn handle_event(
         Event::Mouse(mouse) => {
             let size = terminal.size()?;
             let area = Rect::new(0, 0, size.width, size.height);
-            if handle_mouse(state, mouse, area) {
-                *needs_draw = true;
+            match handle_mouse(state, mouse, area, Instant::now())? {
+                MouseOutcome::Exit(exit) => return Ok(Some(exit)),
+                MouseOutcome::Changed => {
+                    start_search_if_requested(state, search_tx);
+                    *needs_draw = true;
+                }
+                MouseOutcome::Ignored => {}
             }
         }
         _ => {}
@@ -289,28 +299,48 @@ fn run_search(engine: &mut SearchEngine, request: SearchRequest) -> SearchResult
 
 const MOUSE_SCROLL_LINES: isize = 3;
 
-fn handle_mouse(state: &mut AppState, mouse: MouseEvent, area: Rect) -> bool {
-    if state.modal.is_some() {
-        return false;
-    }
+enum MouseOutcome {
+    Ignored,
+    Changed,
+    Exit(TuiExit),
+}
 
+fn handle_mouse(
+    state: &mut AppState,
+    mouse: MouseEvent,
+    area: Rect,
+    now: Instant,
+) -> Result<MouseOutcome> {
     let delta = match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            return Ok(
+                match mouse::handle_click(state, mouse.column, mouse.row, now)? {
+                    Some(exit) => MouseOutcome::Exit(exit),
+                    None => MouseOutcome::Changed,
+                },
+            );
+        }
+        MouseEventKind::Moved => {
+            return Ok(if mouse::handle_move(state, mouse.column, mouse.row) {
+                MouseOutcome::Changed
+            } else {
+                MouseOutcome::Ignored
+            });
+        }
         MouseEventKind::ScrollUp => -MOUSE_SCROLL_LINES,
         MouseEventKind::ScrollDown => MOUSE_SCROLL_LINES,
-        _ => return false,
+        _ => return Ok(MouseOutcome::Ignored),
     };
+    if state.modal.is_some() || state.show_help {
+        return Ok(MouseOutcome::Ignored);
+    }
 
     match layout::scroll_target(area, state.show_preview, mouse.column, mouse.row) {
-        Some(ScrollTarget::Results) => {
-            state.move_selection(delta);
-            true
-        }
-        Some(ScrollTarget::Preview) => {
-            state.scroll_preview(delta);
-            true
-        }
-        None => false,
+        Some(ScrollTarget::Results) => state.move_selection(delta),
+        Some(ScrollTarget::Preview) => state.scroll_preview(delta),
+        None => return Ok(MouseOutcome::Ignored),
     }
+    Ok(MouseOutcome::Changed)
 }
 
 /// Restore the terminal before the default panic handler runs. Without this,
@@ -329,6 +359,7 @@ fn install_panic_hook() {
 
 fn restore_terminal_modes() {
     let mut stdout = io::stdout();
+    mouse::reset_pointer(&mut stdout);
     let _ = execute!(
         stdout,
         DisableMouseCapture,
@@ -384,6 +415,7 @@ impl Drop for TerminalSetupGuard {
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+    mouse::reset_pointer(terminal.backend_mut());
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -422,6 +454,12 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    /// Sends a mouse event and returns whether it changed anything.
+    fn send_mouse(state: &mut AppState, event: MouseEvent, area: Rect) -> bool {
+        let outcome = super::handle_mouse(state, event, area, std::time::Instant::now()).unwrap();
+        matches!(outcome, super::MouseOutcome::Changed)
     }
 
     fn search_request(generation: u64, query: &str) -> SearchRequest {
@@ -791,7 +829,7 @@ mod tests {
     fn mouse_wheel_over_results_moves_selection() {
         let mut state = test_state((0..10).map(|idx| session(&idx.to_string())).collect());
 
-        assert!(super::handle_mouse(
+        assert!(send_mouse(
             &mut state,
             mouse(MouseEventKind::ScrollDown, 10, 6),
             Rect::new(0, 0, 120, 40),
@@ -805,7 +843,7 @@ mod tests {
     fn mouse_wheel_over_preview_scrolls_preview() {
         let mut state = test_state(vec![session("a")]);
 
-        assert!(super::handle_mouse(
+        assert!(send_mouse(
             &mut state,
             mouse(MouseEventKind::ScrollDown, 100, 6),
             Rect::new(0, 0, 120, 40),
@@ -1037,7 +1075,7 @@ mod tests {
     fn mouse_wheel_outside_main_area_is_ignored() {
         let mut state = test_state(vec![session("a")]);
 
-        assert!(!super::handle_mouse(
+        assert!(!send_mouse(
             &mut state,
             mouse(MouseEventKind::ScrollDown, 10, 1),
             Rect::new(0, 0, 120, 40),
@@ -1053,7 +1091,7 @@ mod tests {
         handle_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
         assert!(state.modal.is_some());
 
-        assert!(!super::handle_mouse(
+        assert!(!send_mouse(
             &mut state,
             mouse(MouseEventKind::ScrollDown, 10, 6),
             Rect::new(0, 0, 120, 40),
@@ -1595,5 +1633,307 @@ mod tests {
             }
             super::TuiExit::Quit => panic!("expected resume exit"),
         }
+    }
+    /// The screen cell where `text` first appears on row `y`.
+    fn position_in_row(terminal: &TestTerminal, y: u16, text: &str) -> (u16, u16) {
+        let buffer = terminal.backend().buffer();
+        let cells: Vec<&str> = (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
+        let x = (0..cells.len())
+            .find(|&x| cells[x..].concat().starts_with(text))
+            .unwrap_or_else(|| panic!("{text:?} is not on row {y}"));
+        (x as u16, y)
+    }
+
+    /// The screen cell where `text` first appears.
+    fn position_of(terminal: &TestTerminal, text: &str) -> (u16, u16) {
+        let buffer = terminal.backend().buffer();
+        let y = (0..buffer.area.height)
+            .find(|&y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(text)
+            })
+            .unwrap_or_else(|| panic!("{text:?} is not on screen"));
+        position_in_row(terminal, y, text)
+    }
+
+    fn click(
+        state: &mut AppState,
+        (column, row): (u16, u16),
+        now: Instant,
+    ) -> Option<super::TuiExit> {
+        let event = mouse(
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+        );
+        match super::handle_mouse(state, event, Rect::new(0, 0, 120, 30), now).unwrap() {
+            super::MouseOutcome::Exit(exit) => Some(exit),
+            _ => None,
+        }
+    }
+
+    fn resume_command(exit: Option<super::TuiExit>) -> Vec<String> {
+        match exit {
+            Some(super::TuiExit::Resume { command, .. }) => command,
+            _ => panic!("expected a resume exit"),
+        }
+    }
+
+    fn vibe_sessions(count: usize) -> Vec<Session> {
+        (0..count)
+            .map(|n| session_for_agent(&format!("vibe-{n}"), "vibe", "/tmp/fast-resume"))
+            .collect()
+    }
+
+    #[test]
+    fn clicking_a_result_selects_it() {
+        let mut state = test_state(vibe_sessions(10));
+        let terminal = drawn(&state);
+        let title = state.visible[4].title.clone();
+
+        let exit = click(&mut state, position_of(&terminal, &title), Instant::now());
+
+        assert!(exit.is_none());
+        assert_eq!(state.selected, 4);
+    }
+
+    #[test]
+    fn double_clicking_a_result_resumes_it() {
+        let mut state = test_state(vibe_sessions(10));
+        let terminal = drawn(&state);
+        let id = state.visible[4].id.clone();
+        let row = position_of(&terminal, &state.visible[4].title);
+        let start = Instant::now();
+
+        assert!(click(&mut state, row, start).is_none());
+        let exit = click(&mut state, row, start + Duration::from_millis(200));
+
+        assert_eq!(resume_command(exit), vec!["vibe", "--resume", id.as_str()]);
+    }
+
+    #[test]
+    fn slow_or_split_clicks_only_select() {
+        let mut state = test_state(vibe_sessions(10));
+        let terminal = drawn(&state);
+        let first = position_of(&terminal, &state.visible[3].title);
+        let second = position_of(&terminal, &state.visible[4].title);
+        let start = Instant::now();
+
+        click(&mut state, first, start);
+        assert!(click(&mut state, first, start + Duration::from_millis(600)).is_none());
+        assert!(click(&mut state, second, start + Duration::from_millis(700)).is_none());
+
+        assert_eq!(state.selected, 4);
+    }
+
+    #[test]
+    fn clicking_an_agent_tab_filters_by_that_agent() {
+        let mut sessions = vibe_sessions(3);
+        sessions.push(session_for_agent("claude-1", "claude", "/tmp/fast-resume"));
+        let mut state = test_state(sessions);
+        let mut terminal = drawn(&state);
+        let tabs = super::layout::app(Rect::new(0, 0, 120, 30), true).filters.y;
+
+        click(
+            &mut state,
+            position_in_row(&terminal, tabs, "claude"),
+            Instant::now(),
+        );
+        assert_eq!(state.query, "agent:claude");
+        assert!(state.take_search_request().is_some());
+
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        click(
+            &mut state,
+            position_in_row(&terminal, tabs, "All"),
+            Instant::now(),
+        );
+        assert_eq!(state.query, "");
+    }
+
+    #[test]
+    fn clicks_wait_for_a_new_frame_after_the_layout_changes() {
+        let mut sessions = vibe_sessions(3);
+        sessions.push(session_for_agent("claude-1", "claude", "/tmp/fast-resume"));
+        let mut state = test_state(sessions);
+        let terminal = drawn(&state);
+        let tabs = super::layout::app(Rect::new(0, 0, 120, 30), true).filters.y;
+        let row = position_of(&terminal, &state.visible[2].title);
+
+        click(
+            &mut state,
+            position_in_row(&terminal, tabs, "claude"),
+            Instant::now(),
+        );
+        click(&mut state, row, Instant::now());
+
+        assert_eq!(state.selected, 0, "a stale row was clicked");
+    }
+
+    #[test]
+    fn clicking_yolo_modal_buttons_runs_the_matching_command() {
+        for (button, yolo) in [("No (n)", false), ("Yolo (y)", true)] {
+            let mut state = test_state(vec![session("a")]);
+            handle_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+            let modal = state.modal.as_ref().unwrap();
+            let expected = if yolo {
+                modal.yolo_command.clone()
+            } else {
+                modal.normal_command.clone()
+            };
+            let terminal = drawn(&state);
+
+            let exit = click(&mut state, position_of(&terminal, button), Instant::now());
+
+            assert_eq!(resume_command(exit), expected, "{button}");
+        }
+    }
+
+    #[test]
+    fn clicking_outside_the_yolo_modal_closes_it() {
+        let mut state = test_state(vec![session("a")]);
+        handle_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        let terminal = drawn(&state);
+
+        click(
+            &mut state,
+            position_of(&terminal, "Resume session"),
+            Instant::now(),
+        );
+        assert!(state.modal.is_some(), "a click inside closed the modal");
+
+        drawn(&state);
+        assert!(click(&mut state, (0, 0), Instant::now()).is_none());
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn clicking_closes_help() {
+        let mut state = test_state(vibe_sessions(3));
+        state.show_help = true;
+        let terminal = drawn(&state);
+
+        click(
+            &mut state,
+            position_of(&terminal, "Keyboard shortcuts"),
+            Instant::now(),
+        );
+
+        assert!(!state.show_help);
+    }
+    /// Moves the pointer and returns whether the screen needs a redraw.
+    fn move_to(state: &mut AppState, (column, row): (u16, u16)) -> bool {
+        send_mouse(
+            state,
+            mouse(MouseEventKind::Moved, column, row),
+            Rect::new(0, 0, 120, 30),
+        )
+    }
+
+    /// The OSC 22 pointer sequence written for the current hover, if any.
+    fn pointer_output(state: &mut AppState) -> String {
+        let mut out = Vec::new();
+        super::mouse::sync_pointer(state, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn hovering_an_agent_tab_tints_it() {
+        let mut sessions = vibe_sessions(3);
+        sessions.push(session_for_agent("claude-1", "claude", "/tmp/fast-resume"));
+        let mut state = test_state(sessions);
+        let mut terminal = drawn(&state);
+        let tabs = super::layout::app(Rect::new(0, 0, 120, 30), true).filters.y;
+        let tab = position_in_row(&terminal, tabs, "claude");
+        let tint = state.theme.filter_selected_bg;
+        let tinted = |terminal: &TestTerminal| terminal.backend().buffer()[tab].bg == tint;
+        assert!(!tinted(&terminal));
+
+        assert!(move_to(&mut state, tab));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        assert!(tinted(&terminal));
+        let bold = terminal.backend().buffer()[tab].modifier;
+        assert!(
+            !bold.contains(ratatui::style::Modifier::BOLD),
+            "hover looks active"
+        );
+
+        assert!(move_to(&mut state, (0, 0)));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        assert!(!tinted(&terminal));
+    }
+
+    #[test]
+    fn hovering_a_row_tints_it_but_keeps_the_selection_highlight() {
+        let mut state = test_state(vibe_sessions(10));
+        let mut terminal = drawn(&state);
+        let tint = state.theme.filter_selected_bg;
+        let other = position_of(&terminal, &state.visible[2].title);
+        let selected = (other.0, other.1 - 2);
+        let bg = |terminal: &TestTerminal, at: (u16, u16)| terminal.backend().buffer()[at].bg;
+        assert_ne!(bg(&terminal, other), tint);
+
+        assert!(move_to(&mut state, other));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        assert_eq!(bg(&terminal, other), tint);
+        assert_eq!(
+            bg(&terminal, (other.0 - 1, other.1)),
+            tint,
+            "gaps are tinted too"
+        );
+
+        assert!(move_to(&mut state, selected));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+        assert_ne!(bg(&terminal, other), tint, "the tint left the old row");
+        assert_eq!(bg(&terminal, selected), state.theme.selected_bg);
+    }
+
+    #[test]
+    fn hovering_the_unselected_yolo_button_brightens_it() {
+        let mut state = test_state(vec![session("a")]);
+        handle_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        let mut terminal = drawn(&state);
+        let yolo = position_of(&terminal, "Yolo (y)");
+        let before = terminal.backend().buffer()[yolo].fg;
+
+        assert!(move_to(&mut state, yolo));
+        terminal.draw(|frame| super::draw(frame, &state)).unwrap();
+
+        assert_ne!(terminal.backend().buffer()[yolo].fg, before);
+        assert_eq!(terminal.backend().buffer()[yolo].fg, state.theme.foreground);
+    }
+
+    #[test]
+    fn pointer_shows_a_hand_over_click_targets() {
+        let mut state = test_state(vibe_sessions(10));
+        let terminal = drawn(&state);
+        let row = position_of(&terminal, &state.visible[2].title);
+
+        move_to(&mut state, row);
+        assert_eq!(pointer_output(&mut state), "\x1b]22;pointer\x07");
+        move_to(&mut state, (row.0 + 1, row.1));
+        assert_eq!(pointer_output(&mut state), "", "the shape did not change");
+
+        move_to(&mut state, (0, 0));
+        assert_eq!(pointer_output(&mut state), "\x1b]22;default\x07");
+    }
+
+    #[test]
+    fn pointer_follows_the_screen_under_a_still_mouse() {
+        let mut state = test_state(vec![session("a")]);
+        let terminal = drawn(&state);
+        move_to(&mut state, position_of(&terminal, "▸"));
+        assert_eq!(pointer_output(&mut state), "\x1b]22;pointer\x07");
+
+        // A dialog opens over the row without the mouse moving.
+        handle_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        drawn(&state);
+        super::mouse::refresh_hover(&mut state);
+
+        assert_eq!(pointer_output(&mut state), "\x1b]22;default\x07");
     }
 }

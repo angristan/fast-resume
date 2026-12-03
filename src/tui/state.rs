@@ -7,6 +7,7 @@ use crate::query::{Filter, parse_query};
 use crate::search::SearchEngine;
 
 use super::images::AgentImages;
+use super::mouse::{ClickRegions, ClickTarget, LastClick};
 use super::preview::render_preview_lines;
 use super::text::char_to_byte_idx;
 use super::theme::Theme;
@@ -90,6 +91,15 @@ pub(super) struct AppState {
     pub(super) show_preview: bool,
     pub(super) show_help: bool,
     pub(super) modal: Option<YoloModal>,
+    /// Clickable areas of the last drawn frame.
+    pub(super) click_regions: ClickRegions,
+    pub(super) last_click: Option<LastClick>,
+    /// Pointer position from the last mouse move.
+    pub(super) mouse_position: Option<(u16, u16)>,
+    /// Click target under the pointer.
+    pub(super) hover: Option<ClickTarget>,
+    /// Whether the terminal shows the hand pointer.
+    pub(super) pointer_hand: bool,
     pub(super) images: Option<AgentImages>,
     pub(super) theme: Theme,
     search_generation: u64,
@@ -153,6 +163,11 @@ impl AppState {
             show_preview: true,
             show_help: false,
             modal: None,
+            click_regions: ClickRegions::default(),
+            last_click: None,
+            mouse_position: None,
+            hover: None,
+            pointer_hand: false,
             images,
             theme,
             search_generation: 0,
@@ -322,6 +337,15 @@ impl AppState {
         self.reset_preview_scroll();
     }
 
+    /// Selects the visible result at `index`. Selecting the current result
+    /// keeps its preview scroll position.
+    pub(super) fn select(&mut self, index: usize) {
+        if index < self.visible.len() && index != self.selected {
+            self.selected = index;
+            self.reset_preview_scroll();
+        }
+    }
+
     /// Shows the top of the preview at once, without easing.
     fn reset_preview_scroll(&mut self) {
         self.preview_scroll = 0;
@@ -445,7 +469,13 @@ impl AppState {
         } else {
             Some(available[next - 1].0.to_string())
         };
-        self.query = update_agent_in_query(&self.query, next_agent.as_deref());
+        self.set_agent_filter(next_agent.as_deref());
+    }
+
+    /// Filters by `agent`, or shows all agents for `None`, by rewriting the
+    /// `agent:` keyword in the query.
+    pub(super) fn set_agent_filter(&mut self, agent: Option<&str>) {
+        self.query = update_agent_in_query(&self.query, agent);
         self.cursor = self.query.chars().count();
         self.agent_filter = None;
         self.request_search();
