@@ -1,3 +1,16 @@
+# [2.17.0](https://github.com/angristan/fast-resume/compare/v2.16.0...v2.17.0) (2026-12-03)
+
+### Bug Fixes
+
+* **tui:** stop the preview from scrolling past its end ([#133](https://github.com/angristan/fast-resume/issues/133)) ([d3bb228](https://github.com/angristan/fast-resume/commit/d3bb2283d1ee2dcfa7a1523bd95dab105cc63e9e))
+
+### Features
+
+* **tui:** ease preview scrolling and show a scrollbar ([#134](https://github.com/angristan/fast-resume/issues/134)) ([659e40d](https://github.com/angristan/fast-resume/commit/659e40d2a170083153c80dd393b0c6e92d26a224)), closes [#133](https://github.com/angristan/fast-resume/issues/133)
+* **tui:** keep the result list still and show a scrollbar ([#135](https://github.com/angristan/fast-resume/issues/135)) ([73eca2c](https://github.com/angristan/fast-resume/commit/73eca2c59902cc9db1225a2beb4bedaa040b3087))
+* **tui:** load more results on scroll and show the match count ([#138](https://github.com/angristan/fast-resume/issues/138)) ([b03be63](https://github.com/angristan/fast-resume/commit/b03be63a2fcb8f9a5e9197567f5b4433eb459f0c))
+* **tui:** select, resume, and filter with the mouse ([#137](https://github.com/angristan/fast-resume/issues/137)) ([fd21386](https://github.com/angristan/fast-resume/commit/fd21386e2e1d047a2d751da7c62fa0432bbda30c))
+
 # [2.16.0](https://github.com/angristan/fast-resume/compare/v2.15.2...v2.16.0) (2026-12-01)
 
 ### Bug Fixes
