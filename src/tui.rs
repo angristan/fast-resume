@@ -1184,6 +1184,19 @@ mod tests {
     }
 
     #[test]
+    fn copy_session_id_waits_for_pending_search_results() {
+        let mut state = test_state(vec![session("a")]);
+
+        handle_key(&mut state, key(KeyCode::Char('z'), KeyModifiers::NONE)).unwrap();
+        state.take_search_request().unwrap();
+        let exit = handle_key(&mut state, key(KeyCode::Char('o'), KeyModifiers::CONTROL)).unwrap();
+
+        assert!(exit.is_none());
+        assert_eq!(state.query, "z");
+        assert_eq!(state.status, PENDING_SEARCH_STATUS);
+    }
+
+    #[test]
     fn actions_wait_for_pending_search_results_before_using_selection() {
         let mut state = test_state(vec![session("a")]);
 

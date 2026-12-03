@@ -844,7 +844,7 @@ fn footer_line(status: &str, width: u16, theme: &Theme) -> Line<'static> {
 }
 
 fn draw_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let popup = centered_rect(68, 23, area);
+    let popup = centered_rect(68, 24, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -870,6 +870,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
         Line::styled("Preview and actions", Style::new().bold().fg(theme.accent)),
         Line::raw("  Enter                        Resume session"),
         Line::raw("  Ctrl+Y                      Copy resume command"),
+        Line::raw("  Ctrl+O                      Copy session ID"),
         Line::raw("  Ctrl+P                      Toggle preview"),
         Line::raw("  Alt++ / Alt+-               Scroll preview"),
         Line::raw("  Mouse wheel                 Scroll under pointer"),

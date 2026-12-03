@@ -47,6 +47,7 @@ pub(super) fn handle_key(state: &mut AppState, key: KeyEvent) -> Result<Option<T
                 return Ok(Some(exit));
             }
         }
+        (KeyCode::Char('o'), KeyModifiers::CONTROL) => copy_session_id(state),
         (KeyCode::Char('p'), KeyModifiers::CONTROL) => state.show_preview = !state.show_preview,
         (KeyCode::Esc, _) => return Ok(Some(TuiExit::Quit)),
         (KeyCode::Enter, _) => {
@@ -177,19 +178,32 @@ fn finish_action(
             } else {
                 format!("cd {} && {}", shell_quote(&session.directory), command)
             };
-            // Without a local clipboard (SSH, headless hosts), OSC 52 asks the
-            // terminal to copy instead. Terminals do not acknowledge it, so
-            // delivery is best effort.
-            let copied = Clipboard::new()
-                .and_then(|mut clipboard| clipboard.set_text(full.clone()))
-                .is_ok()
-                || execute!(io::stdout(), CopyToClipboard::to_clipboard_from(&full)).is_ok();
-            state.show_notice(if copied {
-                format!("copied: {full}")
-            } else {
-                format!("clipboard unavailable: {full}")
-            });
+            copy_to_clipboard(state, "copied", full);
             Ok(None)
         }
     }
+}
+
+fn copy_session_id(state: &mut AppState) {
+    if state.search_pending() {
+        state.set_status(PENDING_SEARCH_STATUS);
+        return;
+    }
+    if let Some(id) = state.selected_session().map(|session| session.id.clone()) {
+        copy_to_clipboard(state, "copied session ID", id);
+    }
+}
+
+// Without a local clipboard (SSH, headless hosts), OSC 52 asks the terminal
+// to copy instead. Terminals do not acknowledge it, so delivery is best effort.
+fn copy_to_clipboard(state: &mut AppState, label: &str, text: String) {
+    let copied = Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(text.clone()))
+        .is_ok()
+        || execute!(io::stdout(), CopyToClipboard::to_clipboard_from(&text)).is_ok();
+    state.show_notice(if copied {
+        format!("{label}: {text}")
+    } else {
+        format!("clipboard unavailable: {text}")
+    });
 }
