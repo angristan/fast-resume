@@ -46,7 +46,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS arm64 runners can wait in GitHub's queue until the job is
+        # cancelled. Manual (release) runs test macOS on Intel instead, so a
+        # release never waits for them. Pull requests and pushes keep arm64.
+        os:
+          - ubuntu-latest
+          - ${{ github.event_name == 'workflow_dispatch' && 'macos-26-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -78,7 +83,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26]
+        # Manual (release) runs skip the macOS arm64 leg: see the rust job.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "ubuntu-24.04-arm"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-26"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31.11.1
@@ -113,12 +119,16 @@ jobs:
       fail-fast: false
       matrix:
         platform:
+          # Manual (release) runs cross-build this wheel on Intel: see the
+          # rust job. Pull requests and pushes build and run it on arm64.
           - name: macOS (Apple Silicon)
-            runner: macos-26
+            runner: ${{ github.event_name == 'workflow_dispatch' && 'macos-26-intel' || 'macos-26' }}
             target: aarch64-apple-darwin
+            arch: arm64
           - name: macOS (Intel)
             runner: macos-26-intel
             target: x86_64-apple-darwin
+            arch: x86_64
           - name: Linux (x86_64)
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -152,13 +162,24 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist --compatibility pypi
 
+      # A wheel cross-built for another architecture cannot run here.
       - name: Verify wheel installs and runs
+        if: runner.os != 'macOS' || (runner.arch == 'ARM64') == (matrix.platform.arch == 'arm64')
         run: |
           python -m venv .wheel-test
           .wheel-test/bin/pip install dist/*.whl
           .wheel-test/bin/fr --version
           .wheel-test/bin/fr --help
           .wheel-test/bin/fast-resume --version
+
+      - name: Verify macOS wheel architecture
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          python npm/scripts/extract_wheel_binary.py --wheel-dir dist --output .wheel-arch
+          test "$(lipo -archs .wheel-arch/bin/fr)" = "$ARCH"
+          ls dist/*_"$ARCH".whl
 
   release:
     name: Release
@@ -232,17 +253,25 @@ jobs:
       fail-fast: false
       matrix:
         platform:
+          # Cross-built on Intel, because macOS arm64 runners can wait in
+          # GitHub's queue until the job is cancelled.
           - name: macOS (Apple Silicon)
-            runner: macos-26
+            runner: macos-26-intel
+            target: aarch64-apple-darwin
             archive: macos-arm64
+            arch: arm64
           - name: macOS (Intel)
             runner: macos-26-intel
+            target: x86_64-apple-darwin
             archive: macos-x86_64
+            arch: x86_64
           - name: Linux (x86_64)
             runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
             archive: linux-x86_64
           - name: Linux (ARM64)
             runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
             archive: linux-arm64
     permissions:
       contents: write
@@ -252,6 +281,8 @@ jobs:
           ref: v${{ needs.release.outputs.new_release_version }}
       - uses: dtolnay/rust-toolchain@stable
         id: toolchain
+        with:
+          targets: ${{ matrix.platform.target }}
 
       - name: Cache Cargo dependencies and release build output
         uses: actions/cache@v6
@@ -260,28 +291,37 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-release-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ matrix.platform.target }}-release-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-release-${{ steps.toolchain.outputs.cachekey }}-
+            cargo-${{ matrix.platform.target }}-release-${{ steps.toolchain.outputs.cachekey }}-
 
       - name: Build binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target ${{ matrix.platform.target }}
 
       - name: Package binary
         env:
           VERSION: ${{ needs.release.outputs.new_release_version }}
           PLATFORM: ${{ matrix.platform.archive }}
+          TARGET: ${{ matrix.platform.target }}
         run: |
           mkdir -p dist/fr
-          cp target/release/fr dist/fr/fr
+          cp "target/$TARGET/release/fr" dist/fr/fr
           chmod +x dist/fr/fr
           ln -sf fr dist/fr/fast-resume
           tar -czf "dist/fast-resume-${VERSION}-${PLATFORM}.tar.gz" -C dist fr
 
+      # A binary cross-built for another architecture cannot run here.
       - name: Verify binary runs
+        if: runner.os != 'macOS' || (runner.arch == 'ARM64') == (matrix.platform.arch == 'arm64')
         run: |
           ./dist/fr/fr --version
           ./dist/fr/fr --help
+
+      - name: Verify macOS binary architecture
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.platform.arch }}
+        run: test "$(lipo -archs dist/fr/fr)" = "$ARCH"
 
       - name: Upload to GitHub Release
         env:
@@ -303,14 +343,17 @@ jobs:
       fail-fast: false
       matrix:
         platform:
+          # Cross-built on Intel: see build-binaries.
           - name: macOS (Apple Silicon)
-            runner: macos-26
+            runner: macos-26-intel
             target: aarch64-apple-darwin
+            arch: arm64
             artifact: python-wheel-macos-arm64
             npm_package: fast-resume-darwin-arm64
           - name: macOS (Intel)
             runner: macos-26-intel
             target: x86_64-apple-darwin
+            arch: x86_64
             artifact: python-wheel-macos-x86_64
             npm_package: fast-resume-darwin-x64
           - name: Linux (x86_64)
@@ -354,13 +397,24 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist --compatibility pypi
 
+      # A wheel cross-built for another architecture cannot run here.
       - name: Verify wheel installs and runs
+        if: runner.os != 'macOS' || (runner.arch == 'ARM64') == (matrix.platform.arch == 'arm64')
         run: |
           python -m venv .wheel-test
           .wheel-test/bin/pip install dist/*.whl
           .wheel-test/bin/fr --version
           .wheel-test/bin/fr --help
           .wheel-test/bin/fast-resume --version
+
+      - name: Verify macOS wheel architecture
+        if: runner.os == 'macOS'
+        env:
+          ARCH: ${{ matrix.platform.arch }}
+        run: |
+          python npm/scripts/extract_wheel_binary.py --wheel-dir dist --output .wheel-arch
+          test "$(lipo -archs .wheel-arch/bin/fr)" = "$ARCH"
+          ls dist/*_"$ARCH".whl
 
       - uses: actions/upload-artifact@v7
         with:

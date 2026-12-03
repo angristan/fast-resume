@@ -80,6 +80,8 @@ not need a separate Nix version bump. CI checks the package on Linux and macOS.
 
 Release automation also builds standalone macOS and Linux archives and dispatches the Homebrew formula update. Pull-request CI builds and installs wheels for macOS ARM64/Intel and Linux ARM64/x86_64. Pushes to `master` run CI only. Release and publishing jobs run only from a manual workflow run.
 
+GitHub's macOS arm64 runners can stay queued until GitHub cancels the job, so releases do not use them. A manual run tests macOS on Intel, skips the macOS Nix check, and cross-builds the Apple Silicon wheels and archive on Intel. It checks their architecture with `lipo` instead of running them. Pull requests and pushes to `master` still build, test, and run everything on macOS arm64.
+
 ### Releasing
 
 To release, run the CI workflow manually on `master` (Actions → CI → Run workflow, or `gh workflow run CI --ref master`) and leave the version empty. semantic-release then picks the next version from the Conventional Commits merged since the last tag, updates `CHANGELOG.md` and the package versions, tags the release, and the publishing jobs run. If no commit since the last tag calls for a release, the run publishes nothing.
