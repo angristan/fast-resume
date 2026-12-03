@@ -189,6 +189,8 @@ Press `F1` in the TUI to show all keyboard shortcuts.
 | `Page Up` / `Page Down` | Move by 10 rows |
 | `Enter` | Resume the selected session |
 
+The list loads 100 results at a time. When the selection gets within 20 rows of the last loaded result, the next 100 load. While more sessions match than the list holds, the header shows both counts, for example `100 of 412 shown`.
+
 ### Preview and actions
 
 | Key | Action |

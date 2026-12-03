@@ -94,6 +94,20 @@ impl SearchEngine {
             .search_with_offset(query, agent_filter, directory_filter, offset, limit)
             .map(|hits| hits.into_iter().map(|hit| hit.session).collect())
     }
+
+    /// The first `limit` matching sessions, and how many match in total.
+    pub fn search_result_with_total(
+        &self,
+        query: &str,
+        agent_filter: Option<&str>,
+        directory_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<Session>, usize)> {
+        let (hits, total) =
+            self.index
+                .search_with_total(query, agent_filter, directory_filter, 0, limit)?;
+        Ok((hits.into_iter().map(|hit| hit.session).collect(), total))
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +140,31 @@ mod tests {
             .collect();
         ids.sort();
         ids
+    }
+
+    #[test]
+    fn search_with_total_counts_matches_beyond_the_limit() {
+        let temp = tempdir().unwrap();
+        let index = SessionIndex::open(temp.path().join("index")).unwrap();
+        let mut sessions: Vec<_> = (0..12)
+            .map(|n| session(&format!("auth-{n}"), "claude", "Auth", "/tmp", "token"))
+            .collect();
+        sessions.push(session("other", "codex", "Other", "/tmp", "button"));
+        index.rebuild(sessions).unwrap();
+        let engine = SearchEngine::from_index(index);
+
+        let (all, total) = engine.search_result_with_total("", None, None, 5).unwrap();
+        assert_eq!((all.len(), total), (5, 13));
+
+        let (matches, total) = engine
+            .search_result_with_total("token", None, None, 5)
+            .unwrap();
+        assert_eq!((matches.len(), total), (5, 12));
+
+        let (none, total) = engine
+            .search_result_with_total("token", None, None, 0)
+            .unwrap();
+        assert_eq!((none.len(), total), (0, 12));
     }
 
     #[test]

@@ -329,11 +329,26 @@ impl SessionIndex {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
+        self.search_with_total(query, agent_filter, directory_filter, offset, limit)
+            .map(|(hits, _total)| hits)
+    }
+
+    /// Like `search_with_offset`, and also returns how many sessions match
+    /// in total. One pass over the index finds both.
+    pub fn search_with_total(
+        &self,
+        query: &str,
+        agent_filter: Option<&str>,
+        directory_filter: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<SearchHit>, usize)> {
         let now = Utc::now().timestamp_millis() as f64 / 1_000.0;
         self.search_at(query, agent_filter, directory_filter, offset, limit, now)
     }
 
-    /// Search with recency measured from `now` (Unix seconds).
+    /// Search with recency measured from `now` (Unix seconds). Returns the
+    /// requested hits and the total number of matches.
     fn search_at(
         &self,
         query: &str,
@@ -342,23 +357,23 @@ impl SessionIndex {
         offset: usize,
         limit: usize,
         now: f64,
-    ) -> Result<Vec<SearchHit>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-
+    ) -> Result<(Vec<SearchHit>, usize)> {
         let searcher = self.searcher()?;
         let (query, has_text) = self.build_search_query(query, agent_filter, directory_filter)?;
+        if limit == 0 {
+            return Ok((Vec::new(), searcher.search(&query, &Count)?));
+        }
         if !has_text {
             let collector = TopDocs::with_limit(limit)
                 .and_offset(offset)
                 .order_by_fast_field::<f64>("timestamp", Order::Desc);
-            let hits: Vec<(Option<f64>, DocAddress)> = searcher.search(&query, &collector)?;
-            self.hits_to_sessions(
+            let (total, hits) = searcher.search(&query, &(Count, collector))?;
+            let hits = self.hits_to_sessions(
                 &searcher,
                 hits.into_iter()
                     .map(|(score, addr)| (score.unwrap_or_default() as f32, addr)),
-            )
+            )?;
+            Ok((hits, total))
         } else {
             let collector =
                 TopDocs::with_limit(limit)
@@ -378,12 +393,13 @@ impl SessionIndex {
                             )
                         }
                     });
-            let hits: Vec<((f64, f64), DocAddress)> = searcher.search(&query, &collector)?;
-            self.hits_to_sessions(
+            let (total, hits) = searcher.search(&query, &(Count, collector))?;
+            let hits = self.hits_to_sessions(
                 &searcher,
                 hits.into_iter()
                     .map(|((score, _timestamp), addr)| (score as f32, addr)),
-            )
+            )?;
+            Ok((hits, total))
         }
     }
 
@@ -662,6 +678,7 @@ mod tests {
             let ids: Vec<_> = index
                 .search_at("shared pagination phrase", None, None, 0, 10, now)
                 .unwrap()
+                .0
                 .into_iter()
                 .map(|hit| hit.session.id)
                 .collect();
