@@ -591,8 +591,8 @@ fn collect_opencode_v2_rows(
     let mut parts = if conn.table_exists(None, "session_part").ok()? {
         Some(
             conn.prepare(
-                "SELECT json_extract(data, '$.text') FROM session_part
-             WHERE message_id = ?1 AND session_id = ?2 AND type = 'text' ORDER BY ordinal",
+                "SELECT data FROM session_part
+                 WHERE message_id = ?1 AND session_id = ?2 AND type = 'text' ORDER BY ordinal",
             )
             .ok()?,
         )
@@ -630,9 +630,12 @@ fn collect_opencode_v2_rows(
                 .query_map([&message_id, &session_id], |row| row.get::<_, String>(0))
                 .ok()?;
             for row in rows {
-                match row {
-                    Ok(text) if !text.is_empty() => texts.push(text),
-                    Err(_) if strict => return None,
+                let part = row
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                match part.as_ref().and_then(|part| part["text"].as_str()) {
+                    Some(text) if !text.is_empty() => texts.push(text.to_owned()),
+                    None if strict => return None,
                     _ => {}
                 }
             }
@@ -2226,23 +2229,24 @@ mod tests {
         );
 
         conn.execute(
-            "UPDATE session_part SET data = '{', time_updated = 1720000002000 WHERE ordinal = 3",
+            "UPDATE session_part SET data = '{', time_updated = 1720000002000 WHERE ordinal = 0",
             [],
         )
         .unwrap();
         let failed = adapter.find_sessions_incremental(&known);
         assert!(failed.new_or_modified.is_empty());
         assert!(failed.deleted_ids.is_empty());
+        assert_eq!(adapter.find_sessions()[0].content, "  Inline\n\n  Last");
 
         conn.execute(
-            r#"UPDATE session_part SET data = '{"type":"text","text":"Edited"}' WHERE ordinal = 3"#,
+            r#"UPDATE session_part SET data = '{"type":"text","text":"Edited"}' WHERE ordinal = 0"#,
             [],
         )
         .unwrap();
         let refreshed = adapter.find_sessions_incremental(&known);
         assert_eq!(
             refreshed.new_or_modified[0].content,
-            "  Inline\n\n  First\n\n  Edited"
+            "  Inline\n\n  Edited\n\n  Last"
         );
     }
 
