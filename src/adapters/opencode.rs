@@ -127,7 +127,7 @@ impl DbSchema {
     fn activity_tables(self) -> &'static [&'static str] {
         match self {
             Self::V1 => &["message", "part"],
-            Self::V2 => &["session_message"],
+            Self::V2 => &["session_message", "session_part"],
         }
     }
 }
@@ -586,6 +586,19 @@ fn collect_opencode_v2_rows(
     strict: bool,
     content: &mut DbContent,
 ) -> Option<()> {
+    // Older databases have only inline replies. A newer database may contain
+    // both formats, so look up parts by message only for empty envelopes.
+    let mut parts = if conn.table_exists(None, "session_part").ok()? {
+        Some(
+            conn.prepare(
+                "SELECT json_extract(data, '$.text') FROM session_part
+             WHERE message_id = ?1 AND session_id = ?2 AND type = 'text' ORDER BY ordinal",
+            )
+            .ok()?,
+        )
+    } else {
+        None
+    };
     let mut stmt = conn.prepare(query).ok()?;
     let rows = stmt
         .query_map(params, |row| {
@@ -608,7 +621,22 @@ fn collect_opencode_v2_rows(
             }
             continue;
         };
-        let texts = opencode_v2_message_texts(&role, &data);
+        let mut texts = opencode_v2_message_texts(&role, &data);
+        if role == "assistant"
+            && data["content"].as_array().is_some_and(Vec::is_empty)
+            && let Some(parts) = &mut parts
+        {
+            let rows = parts
+                .query_map([&message_id, &session_id], |row| row.get::<_, String>(0))
+                .ok()?;
+            for row in rows {
+                match row {
+                    Ok(text) if !text.is_empty() => texts.push(text),
+                    Err(_) if strict => return None,
+                    _ => {}
+                }
+            }
+        }
         if !texts.is_empty() {
             content.texts_by_message.insert(message_id.clone(), texts);
         }
@@ -621,8 +649,7 @@ fn collect_opencode_v2_rows(
     Some(())
 }
 
-/// User rows keep the prompt in `text`; assistant rows keep an ordered
-/// `content` array whose `text` items are the visible reply.
+/// Extract the user prompt or inline assistant text.
 fn opencode_v2_message_texts(role: &str, data: &Value) -> Vec<String> {
     let texts: Vec<&str> = match role {
         "user" => data
@@ -2153,6 +2180,69 @@ mod tests {
         assert_eq!(
             adapter.resume_command(&full[0], false),
             vec!["opencode", "/work/opencode", "--session", "ses_v2"]
+        );
+    }
+
+    #[test]
+    fn v2_reads_split_and_inline_replies_and_refreshes_part_edits() {
+        let temp = tempdir().unwrap();
+        let (adapter, conn) = v2_adapter(&temp);
+        let time = 1_720_000_000_000;
+        insert_v2_session(&conn, "ses_a", "Thread", time);
+        insert_v2_message(
+            &conn,
+            "ses_a",
+            0,
+            "assistant",
+            time,
+            r#"{"content":[{"type":"text","text":"Inline"}]}"#,
+        );
+        insert_v2_message(&conn, "ses_a", 1, "assistant", time, r#"{"content":[]}"#);
+        conn.execute_batch(r#"
+            CREATE TABLE session_part (
+                message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+                time_created INTEGER, time_updated INTEGER, data TEXT,
+                PRIMARY KEY (message_id, ordinal)
+            );
+            INSERT INTO session_part VALUES
+              ('ses_a-msg-1','ses_a',3,'text',1720000001000,1720000001000,'{"type":"text","text":"Last"}'),
+              ('ses_a-msg-1','ses_a',1,'reasoning',1720000001000,1720000001000,'{"type":"reasoning","text":"Hidden"}'),
+              ('ses_a-msg-1','ses_a',2,'tool',1720000001000,1720000001000,'{"type":"tool","text":"Output"}'),
+              ('ses_a-msg-1','ses_a',0,'text',1720000001000,1720000001000,'{"type":"text","text":"First"}');
+        "#).unwrap();
+
+        let full = adapter.find_sessions();
+        let scan = adapter.find_sessions_incremental(&KnownSessions::new());
+        for session in [&full[0], &scan.new_or_modified[0]] {
+            assert_eq!(session.content, "  Inline\n\n  First\n\n  Last");
+            assert_eq!(session.message_count, 2);
+        }
+        let known = known_from(&full);
+        assert!(
+            adapter
+                .find_sessions_incremental(&known)
+                .new_or_modified
+                .is_empty()
+        );
+
+        conn.execute(
+            "UPDATE session_part SET data = '{', time_updated = 1720000002000 WHERE ordinal = 3",
+            [],
+        )
+        .unwrap();
+        let failed = adapter.find_sessions_incremental(&known);
+        assert!(failed.new_or_modified.is_empty());
+        assert!(failed.deleted_ids.is_empty());
+
+        conn.execute(
+            r#"UPDATE session_part SET data = '{"type":"text","text":"Edited"}' WHERE ordinal = 3"#,
+            [],
+        )
+        .unwrap();
+        let refreshed = adapter.find_sessions_incremental(&known);
+        assert_eq!(
+            refreshed.new_or_modified[0].content,
+            "  Inline\n\n  First\n\n  Edited"
         );
     }
 

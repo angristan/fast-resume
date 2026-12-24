@@ -705,6 +705,21 @@ fn lists_opencode_v2_sessions() {
         sessions[0]["resume_command"],
         json!(["opencode", "/repo/opencode", "--session", "ses_v2"])
     );
+
+    rusqlite::Connection::open(temp.path().join(".local/share/opencode/opencode.db"))
+        .unwrap()
+        .execute_batch(r#"
+            CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER,
+                type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+            INSERT INTO session_message VALUES
+                ('msg-2', 'ses_v2', 'assistant', 1, 1784110802000, 1784110802000, '{"content":[]}');
+            INSERT INTO session_part VALUES
+                ('msg-2', 'ses_v2', 0, 'text', 1784110803000, 1784110803000, '{"type":"text","text":"quasar"}');
+        "#)
+        .unwrap();
+    let (stdout, _) = assert_success(run_fr(temp.path(), &["--json", "quasar"]));
+    let payload: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["sessions"][0]["id"], "ses_v2");
 }
 
 #[test]
