@@ -1,3 +1,9 @@
+## [2.17.1](https://github.com/angristan/fast-resume/compare/v2.17.0...v2.17.1) (2026-12-24)
+
+### Bug Fixes
+
+* **opencode:** index split replies and stabilize SQLite scans ([#140](https://github.com/angristan/fast-resume/issues/140)) ([cdc1e15](https://github.com/angristan/fast-resume/commit/cdc1e1522d1575a0979698a867919c6c1edc678d)), references [#141](https://github.com/angristan/fast-resume/issues/141)
+
 # [2.17.0](https://github.com/angristan/fast-resume/compare/v2.16.0...v2.17.0) (2026-12-03)
 
 ### Bug Fixes
