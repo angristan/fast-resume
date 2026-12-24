@@ -705,6 +705,55 @@ fn lists_opencode_v2_sessions() {
         sessions[0]["resume_command"],
         json!(["opencode", "/repo/opencode", "--session", "ses_v2"])
     );
+
+    rusqlite::Connection::open(temp.path().join(".local/share/opencode/opencode.db"))
+        .unwrap()
+        .execute_batch(r#"
+            CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER,
+                type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+            INSERT INTO session_message VALUES
+                ('msg-2', 'ses_v2', 'assistant', 1, 1784110802000, 1784110802000, '{"content":[]}');
+            INSERT INTO session_part VALUES
+                ('msg-2', 'ses_v2', 0, 'text', 1784110803000, 1784110803000, '{"type":"text","text":"quasar"}');
+        "#)
+        .unwrap();
+    let (stdout, _) = assert_success(run_fr(temp.path(), &["--json", "quasar"]));
+    let payload: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(payload["sessions"][0]["id"], "ses_v2");
+}
+
+#[test]
+fn opencode_refresh_keeps_damaged_history_and_updates_healthy_sessions() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    write_opencode_v2_session(home, "ses_bad", "/repo", "originalword");
+    let search = |word: &str| {
+        let (stdout, _) = assert_success(run_fr(home, &["--json", word]));
+        let result: Value = serde_json::from_str(&stdout).unwrap();
+        result["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|session| session["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(search("originalword"), ["ses_bad"]);
+    let conn = rusqlite::Connection::open(home.join(".local/share/opencode/opencode.db")).unwrap();
+    conn.execute_batch(r#"
+        UPDATE session_message SET data = '{', time_updated = 1784110803000;
+        INSERT INTO session_v2 VALUES ('ses_good', NULL, '/repo', 'Other', 1784110804000, 1784110804000);
+        INSERT INTO session_message VALUES ('msg-2', 'ses_good', 'user', 0, 1784110804000, 1784110804000, '{"text":"healthyword"}');
+    "#).unwrap();
+    assert_eq!(search("healthyword"), ["ses_good"]);
+    assert_eq!(search("originalword"), ["ses_bad"]);
+
+    conn.execute(
+        r#"UPDATE session_message SET data = '{"text":"repairedword"}' WHERE id = 'msg-1'"#,
+        [],
+    )
+    .unwrap();
+    assert_eq!(search("repairedword"), ["ses_bad"]);
+    assert!(search("originalword").is_empty());
 }
 
 #[test]
