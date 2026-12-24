@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
-use rusqlite::{Connection, OptionalExtension, ToSql, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, ToSql, params_from_iter};
 use serde_json::Value;
 use walkdir::WalkDir;
 
@@ -299,30 +299,53 @@ impl DbSessionRow {
 /// session also has stale 1.x rows under the same id.
 type ActivityMtimes = HashMap<DbSchema, HashMap<String, i64>>;
 
-fn activity_mtimes(conn: &Connection, layout: &DbLayout) -> ActivityMtimes {
-    layout
-        .sources()
-        .iter()
-        .map(|&source| (source, opencode_activity_mtimes_by_session(conn, source)))
-        .collect()
+fn activity_mtimes(conn: &Connection, layout: &DbLayout) -> Option<ActivityMtimes> {
+    let mut activity = ActivityMtimes::new();
+    for &source in layout.sources() {
+        let mtimes = activity.entry(source).or_default();
+        for table in source.activity_tables() {
+            collect_opencode_activity_mtimes(conn, table, mtimes)?;
+        }
+    }
+    Some(activity)
 }
 
 /// Conversation rows grouped for rendering, independent of the schema.
 #[derive(Default)]
 struct DbContent {
+    // Row failures are local; statement and cursor errors fail the scan.
+    incomplete: HashSet<String>,
     /// Ordered `(message id, role)` pairs per session.
     messages_by_session: HashMap<String, Vec<(String, String)>>,
     texts_by_message: HashMap<String, Vec<String>>,
 }
 
 impl DbContent {
-    /// Loads conversation rows for every session in `source`, or only `ids`.
-    /// Loading every row skips unreadable ones; loading `ids` fails on them.
+    /// `None` requests a full rebuild. Keep each query below SQLite's
+    /// parameter limit when fetching only changed sessions.
     fn load(conn: &Connection, source: DbSchema, ids: Option<&[String]>) -> Option<Self> {
-        match (source, ids) {
-            (DbSchema::V1, None) => Some(load_opencode_v1_content(conn)),
-            (DbSchema::V1, Some(ids)) => load_opencode_v1_content_for(conn, ids),
-            (DbSchema::V2, ids) => load_opencode_v2_content(conn, ids),
+        let mut content = Self::default();
+        match ids {
+            None => content.load_batch(conn, source, &[])?,
+            Some(ids) => {
+                for chunk in ids.chunks(900) {
+                    content.load_batch(conn, source, chunk)?;
+                }
+            }
+        }
+        Some(content)
+    }
+
+    fn load_batch(&mut self, conn: &Connection, source: DbSchema, ids: &[String]) -> Option<()> {
+        let filter = if ids.is_empty() {
+            String::new()
+        } else {
+            let placeholders = vec!["?"; ids.len()].join(",");
+            format!(" AND session_id IN ({placeholders})")
+        };
+        match source {
+            DbSchema::V1 => collect_opencode_v1_rows(conn, &filter, ids, self),
+            DbSchema::V2 => collect_opencode_v2_rows(conn, &filter, ids, self),
         }
     }
 
@@ -365,13 +388,27 @@ fn render_sessions(
     rows.into_iter()
         .filter_map(|(row, mtime)| {
             let content = contents.get_mut(&row.source)?;
+            // A rebuild may show partial history. Retry it even if repair leaves timestamps unchanged.
+            let mtime = if content.incomplete.contains(&row.id) {
+                0.0
+            } else {
+                mtime
+            };
             Some(content.session(agent, row, mtime))
         })
         .collect()
 }
 
+/// Keep the migration cursor, session list, messages and activity markers on
+/// one SQLite snapshot. Closing the connection ends the read transaction.
+fn open_snapshot(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("BEGIN DEFERRED")?;
+    Ok(conn)
+}
+
 fn load_opencode_db(agent: &'static str, db_path: &Path) -> Vec<Session> {
-    let Ok(conn) = Connection::open(db_path) else {
+    let Ok(conn) = open_snapshot(db_path) else {
         return Vec::new();
     };
     let Some(layout) = DbLayout::detect(&conn) else {
@@ -389,7 +426,7 @@ fn load_opencode_db(agent: &'static str, db_path: &Path) -> Vec<Session> {
         };
         contents.insert(source, content);
     }
-    let activity_mtimes = activity_mtimes(&conn, &layout);
+    let activity_mtimes = activity_mtimes(&conn, &layout).unwrap_or_default();
     let rows = rows.into_iter().map(|row| {
         let mtime = row.mtime(&activity_mtimes, db_path);
         (row, mtime)
@@ -402,7 +439,7 @@ fn load_opencode_db_incremental(
     db_path: &Path,
     known: &KnownSessions,
 ) -> IncrementalScan {
-    let Ok(conn) = Connection::open(db_path) else {
+    let Ok(conn) = open_snapshot(db_path) else {
         return failed_incremental_scan(agent);
     };
     let Some(layout) = DbLayout::detect(&conn) else {
@@ -414,7 +451,9 @@ fn load_opencode_db_incremental(
 
     let mut current_ids = HashSet::new();
     let mut sessions_to_fetch = Vec::new();
-    let activity_mtimes = activity_mtimes(&conn, &layout);
+    let Some(activity_mtimes) = activity_mtimes(&conn, &layout) else {
+        return failed_incremental_scan(agent);
+    };
     for row in rows {
         current_ids.insert(row.id.clone());
         let mtime = row.mtime(&activity_mtimes, db_path);
@@ -437,6 +476,8 @@ fn load_opencode_db_incremental(
         let Some(content) = DbContent::load(&conn, source, Some(&fetch_ids)) else {
             return failed_incremental_scan(agent);
         };
+        sessions_to_fetch
+            .retain(|(row, _)| row.source != source || !content.incomplete.contains(&row.id));
         contents.insert(source, content);
     }
 
@@ -447,145 +488,69 @@ fn load_opencode_db_incremental(
     }
 }
 
-/// Loads every OpenCode 1.x message for a full rebuild. Unreadable rows are
-/// skipped so one bad row does not hide the rest of the history.
-fn load_opencode_v1_content(conn: &Connection) -> DbContent {
-    let mut content = DbContent::default();
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, session_id, COALESCE(json_extract(data, '$.role'), '') FROM message ORDER BY time_created ASC",
-    )
-        && let Ok(rows) = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        }) {
-            for (msg_id, session_id, role) in rows.filter_map(Result::ok) {
-                content
-                    .messages_by_session
-                    .entry(session_id)
-                    .or_default()
-                    .push((msg_id, role));
-            }
-        }
-
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT message_id, json_extract(data, '$.text') FROM part WHERE json_extract(data, '$.type') = 'text' ORDER BY time_created ASC",
-    )
-        && let Ok(rows) = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            ))
-        }) {
-            for (message_id, text) in rows.filter_map(Result::ok) {
-                if !text.is_empty() {
-                    content.texts_by_message.entry(message_id).or_default().push(text);
-                }
-            }
-        }
-    content
-}
-
-/// Loads OpenCode 1.x messages for the given sessions. Any error fails the
-/// whole fetch so an incremental refresh never replaces good indexed data.
-fn load_opencode_v1_content_for(conn: &Connection, ids: &[String]) -> Option<DbContent> {
-    let mut content = DbContent::default();
-    for chunk in ids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let query = format!(
-            "SELECT id, session_id, COALESCE(json_extract(data, '$.role'), '') FROM message WHERE session_id IN ({placeholders}) ORDER BY time_created ASC"
-        );
-        let mut stmt = conn.prepare(&query).ok()?;
-        let rows = stmt
-            .query_map(params_from_iter(chunk.iter()), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .ok()?;
-        for row in rows {
-            let (msg_id, session_id, role) = row.ok()?;
-            content
-                .messages_by_session
-                .entry(session_id)
-                .or_default()
-                .push((msg_id, role));
-        }
+/// Guard json_extract so a damaged row cannot abort SQLite's entire result
+/// set. NULL marks malformed JSON; empty strings retain their usual meaning.
+fn collect_opencode_v1_rows(
+    conn: &Connection,
+    filter: &str,
+    ids: &[String],
+    content: &mut DbContent,
+) -> Option<()> {
+    let messages = format!(
+        "SELECT id, session_id,
+                CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.role'), '') END
+         FROM message WHERE 1{filter} ORDER BY time_created"
+    );
+    let mut stmt = conn.prepare(&messages).ok()?;
+    let mut rows = stmt.query(params_from_iter(ids)).ok()?;
+    while let Some(row) = rows.next().ok()? {
+        let Ok(session_id) = row.get::<_, String>(1) else {
+            // Only text IDs can belong to a session in the scan.
+            continue;
+        };
+        let (Ok(id), Ok(role)) = (row.get(0), row.get(2)) else {
+            content.incomplete.insert(session_id);
+            continue;
+        };
+        content
+            .messages_by_session
+            .entry(session_id)
+            .or_default()
+            .push((id, role));
     }
 
-    for chunk in ids.chunks(900) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let query = format!(
-            "SELECT message_id, json_extract(data, '$.text') FROM part WHERE session_id IN ({placeholders}) AND json_extract(data, '$.type') = 'text' ORDER BY time_created ASC"
-        );
-        let mut stmt = conn.prepare(&query).ok()?;
-        let rows = stmt
-            .query_map(params_from_iter(chunk.iter()), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                ))
-            })
-            .ok()?;
-        for row in rows {
-            let (message_id, text) = row.ok()?;
-            if !text.is_empty() {
-                content
-                    .texts_by_message
-                    .entry(message_id)
-                    .or_default()
-                    .push(text);
+    let parts = format!(
+        "SELECT message_id, session_id,
+                CASE WHEN json_valid(data) THEN COALESCE(json_extract(data, '$.text'), '') END
+         FROM part WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.type') = 'text'
+                              ELSE 1 END{filter} ORDER BY time_created"
+    );
+    let mut stmt = conn.prepare(&parts).ok()?;
+    let mut rows = stmt.query(params_from_iter(ids)).ok()?;
+    while let Some(row) = rows.next().ok()? {
+        let (Ok(id), Ok(text)) = (row.get(0), row.get::<_, String>(2)) else {
+            if let Ok(session_id) = row.get(1) {
+                content.incomplete.insert(session_id);
             }
+            continue;
+        };
+        if !text.is_empty() {
+            content.texts_by_message.entry(id).or_default().push(text);
         }
     }
-    Some(content)
-}
-
-/// Loads OpenCode 2.x conversation rows for every session, or only `ids`.
-///
-/// Only user prompts and assistant text are indexed; reasoning, tool calls,
-/// synthetic and system context, shell output, and lifecycle rows are
-/// skipped. Like the 1.x loaders, a full rebuild skips unreadable rows while
-/// an incremental fetch fails on them, so it never replaces an indexed
-/// session with partial content.
-fn load_opencode_v2_content(conn: &Connection, ids: Option<&[String]>) -> Option<DbContent> {
-    const QUERY: &str = "SELECT id, session_id, type, data FROM session_message WHERE type IN ('user', 'assistant')";
-    let mut content = DbContent::default();
-    match ids {
-        None => collect_opencode_v2_rows(
-            conn,
-            &format!("{QUERY} ORDER BY session_id, seq"),
-            [],
-            false,
-            &mut content,
-        )?,
-        Some(ids) => {
-            for chunk in ids.chunks(900) {
-                let placeholders = vec!["?"; chunk.len()].join(",");
-                collect_opencode_v2_rows(
-                    conn,
-                    &format!("{QUERY} AND session_id IN ({placeholders}) ORDER BY session_id, seq"),
-                    params_from_iter(chunk.iter()),
-                    true,
-                    &mut content,
-                )?;
-            }
-        }
-    }
-    Some(content)
+    Some(())
 }
 
 fn collect_opencode_v2_rows(
     conn: &Connection,
-    query: &str,
-    params: impl rusqlite::Params,
-    strict: bool,
+    filter: &str,
+    ids: &[String],
     content: &mut DbContent,
 ) -> Option<()> {
+    let query = format!(
+        "SELECT id, session_id, type, data FROM session_message
+         WHERE type IN ('user', 'assistant'){filter} ORDER BY session_id, seq"
+    );
     // Older databases have only inline replies. A newer database may contain
     // both formats, so look up parts by message only for empty envelopes.
     let mut parts = if conn.table_exists(None, "session_part").ok()? {
@@ -599,26 +564,21 @@ fn collect_opencode_v2_rows(
     } else {
         None
     };
-    let mut stmt = conn.prepare(query).ok()?;
-    let rows = stmt
-        .query_map(params, |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })
-        .ok()?;
-    for row in rows {
-        let parsed = row.ok().and_then(|(message_id, session_id, role, data)| {
-            let data = serde_json::from_str::<Value>(&data).ok()?;
-            Some((message_id, session_id, role, data))
-        });
-        let Some((message_id, session_id, role, data)) = parsed else {
-            if strict {
-                return None;
-            }
+    let mut stmt = conn.prepare(&query).ok()?;
+    let mut rows = stmt.query(params_from_iter(ids)).ok()?;
+    while let Some(row) = rows.next().ok()? {
+        let Ok(session_id) = row.get::<_, String>(1) else {
+            // Only text IDs can belong to a session in the scan.
+            continue;
+        };
+        let data = row
+            .get::<_, String>(3)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let (Ok(message_id), Ok(role), Some(data)) =
+            (row.get::<_, String>(0), row.get::<_, String>(2), data)
+        else {
+            content.incomplete.insert(session_id);
             continue;
         };
         let mut texts = opencode_v2_message_texts(&role, &data);
@@ -626,16 +586,17 @@ fn collect_opencode_v2_rows(
             && data["content"].as_array().is_some_and(Vec::is_empty)
             && let Some(parts) = &mut parts
         {
-            let rows = parts
-                .query_map([&message_id, &session_id], |row| row.get::<_, String>(0))
-                .ok()?;
-            for row in rows {
+            let mut rows = parts.query([&message_id, &session_id]).ok()?;
+            while let Some(row) = rows.next().ok()? {
                 let part = row
+                    .get::<_, String>(0)
                     .ok()
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
                 match part.as_ref().and_then(|part| part["text"].as_str()) {
                     Some(text) if !text.is_empty() => texts.push(text.to_owned()),
-                    None if strict => return None,
+                    None => {
+                        content.incomplete.insert(session_id.clone());
+                    }
                     _ => {}
                 }
             }
@@ -677,60 +638,40 @@ fn opencode_v2_message_texts(role: &str, data: &Value) -> Vec<String> {
         .collect()
 }
 
-fn opencode_activity_mtimes_by_session(
-    conn: &Connection,
-    schema: DbSchema,
-) -> HashMap<String, i64> {
-    let mut mtimes = HashMap::new();
-    for table in schema.activity_tables() {
-        collect_opencode_activity_mtimes(conn, table, &mut mtimes);
-    }
-    mtimes
-}
-
 fn collect_opencode_activity_mtimes(
     conn: &Connection,
     table: &str,
     mtimes: &mut HashMap<String, i64>,
-) {
-    let columns = table_columns(conn, table);
+) -> Option<()> {
+    // PRAGMA returns no columns for absent optional tables (e.g. session_part
+    // before split replies). A failed query must not look like an empty table.
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).ok()?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .ok()?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .ok()?;
     if !columns.contains("session_id") {
-        return;
+        return Some(());
     }
     let Some(time_expr) = row_time_expr(&columns) else {
-        return;
+        return Some(());
     };
 
     let query = format!("SELECT session_id, MAX({time_expr}) FROM {table} GROUP BY session_id");
-    let Ok(mut stmt) = conn.prepare(&query) else {
-        return;
-    };
-    let Ok(rows) = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<i64>>(1)?.unwrap_or_default(),
-        ))
-    }) else {
-        return;
-    };
-
-    for (session_id, mtime) in rows.filter_map(Result::ok) {
+    let mut stmt = conn.prepare(&query).ok()?;
+    let mut rows = stmt.query([]).ok()?;
+    while let Some(row) = rows.next().ok()? {
+        // Keep usable timestamps from the session and other activity tables.
+        let (Ok(session_id), Ok(mtime)) = (row.get(0), row.get::<_, i64>(1)) else {
+            continue;
+        };
         mtimes
             .entry(session_id)
             .and_modify(|known| *known = (*known).max(mtime))
             .or_insert(mtime);
     }
-}
-
-fn table_columns(conn: &Connection, table: &str) -> HashSet<String> {
-    let query = format!("PRAGMA table_info({table})");
-    let Ok(mut stmt) = conn.prepare(&query) else {
-        return HashSet::new();
-    };
-    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
-        return HashSet::new();
-    };
-    rows.filter_map(Result::ok).collect()
+    Some(())
 }
 
 fn row_time_expr(columns: &HashSet<String>) -> Option<String> {
@@ -2233,21 +2174,25 @@ mod tests {
             [],
         )
         .unwrap();
-        let failed = adapter.find_sessions_incremental(&known);
-        assert!(failed.new_or_modified.is_empty());
-        assert!(failed.deleted_ids.is_empty());
-        assert_eq!(adapter.find_sessions()[0].content, "  Inline\n\n  Last");
+        let partial = adapter.find_sessions();
+        assert_eq!(partial[0].content, "  Inline\n\n  Last");
+        insert_v2_session(&conn, "ses_b", "Other", time);
+        let scan = adapter.find_sessions_incremental(&known);
+        assert_eq!(session_ids(&scan.new_or_modified), ["ses_b"]);
+        assert!(scan.deleted_ids.is_empty());
 
         conn.execute(
             r#"UPDATE session_part SET data = '{"type":"text","text":"Edited"}' WHERE ordinal = 0"#,
             [],
         )
         .unwrap();
-        let refreshed = adapter.find_sessions_incremental(&known);
-        assert_eq!(
-            refreshed.new_or_modified[0].content,
-            "  Inline\n\n  Edited\n\n  Last"
-        );
+        let refreshed = adapter.find_sessions_incremental(&known_from(&partial));
+        let repaired = refreshed
+            .new_or_modified
+            .iter()
+            .find(|s| s.id == "ses_a")
+            .unwrap();
+        assert_eq!(repaired.content, "  Inline\n\n  Edited\n\n  Last");
     }
 
     #[test]
@@ -2462,6 +2407,126 @@ mod tests {
         assert_eq!(session_ids(&full), expected);
         assert_eq!(session_ids(&scan.new_or_modified), expected);
         assert_eq!(scan.deleted_ids, ["ses_child"]);
+    }
+
+    #[test]
+    fn sqlite_snapshot_is_read_only_and_does_not_create_a_database() {
+        let temp = tempdir().unwrap();
+        let missing = temp.path().join("missing.db");
+        assert!(open_snapshot(&missing).is_err());
+        assert!(!missing.exists());
+
+        let (adapter, _writer) = v2_adapter(&temp);
+        let reader = open_snapshot(&adapter.db_path).unwrap();
+        assert!(reader.is_readonly("main").unwrap());
+    }
+
+    #[test]
+    fn sqlite_snapshot_keeps_messages_and_activity_consistent_during_writes() {
+        let temp = tempdir().unwrap();
+        let (adapter, writer) = v2_adapter(&temp);
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let time = 1_720_000_000_000;
+        insert_v2_session(&writer, "ses_a", "Thread", time);
+        let reader = open_snapshot(&adapter.db_path).unwrap();
+        let layout = DbLayout::detect(&reader).unwrap();
+        let row = layout.session_rows(&reader, true).unwrap().pop().unwrap();
+        let mut content = DbContent::load(&reader, DbSchema::V2, None).unwrap();
+
+        // Commit after reading the messages, before querying their timestamps.
+        insert_v2_message(
+            &writer,
+            "ses_a",
+            1,
+            "user",
+            time + 5000,
+            r#"{"text":"Later"}"#,
+        );
+        let activity = activity_mtimes(&reader, &layout).unwrap();
+        let marker = row.mtime(&activity, &adapter.db_path);
+        let session = content.session("opencode", row, marker);
+        assert!(session.content.is_empty());
+        let next = adapter.find_sessions_incremental(&known_from(&[session]));
+        assert_eq!(next.new_or_modified[0].content, "» Later");
+    }
+
+    #[test]
+    fn sqlite_snapshot_keeps_migrating_session_visible() {
+        let temp = tempdir().unwrap();
+        let (adapter, writer) = v2_adapter(&temp);
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        create_v1_tables(&writer);
+        insert_v1_session(&writer, "ses_a", "Thread", "Original");
+        let reader = open_snapshot(&adapter.db_path).unwrap();
+        let layout = DbLayout::detect(&reader).unwrap();
+        copy_v1_session_to_v2(&writer, "ses_a", "Copied");
+        let rows = layout.session_rows(&reader, true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, DbSchema::V1);
+        assert_eq!(adapter.find_sessions()[0].content, "» Copied");
+    }
+
+    #[test]
+    fn sqlite_unreadable_activity_and_orphan_rows_leave_other_sessions_searchable() {
+        let temp = tempdir().unwrap();
+        let (adapter, conn) = v2_adapter(&temp);
+        create_v1_tables(&conn);
+        insert_v1_session(&conn, "old", "Old", "Legacy");
+        copy_v1_session_to_v2(&conn, "bad_time", "Original");
+        let known = known_from(&adapter.find_sessions());
+        copy_v1_session_to_v2(&conn, "healthy", "Updated");
+        conn.execute_batch(
+            "UPDATE session_message SET time_updated = 'broken' WHERE session_id = 'bad_time';
+             INSERT INTO session_message VALUES ('orphan', x'FF', 'user', 0, 1, 1, '{}');
+             INSERT INTO message VALUES ('orphan', x'FF', 1, '{}');",
+        )
+        .unwrap();
+
+        let scan = adapter.find_sessions_incremental(&known);
+        assert!(scan.deleted_ids.is_empty());
+        assert!(
+            scan.new_or_modified
+                .iter()
+                .any(|s| s.id == "healthy" && s.content == "» Updated")
+        );
+        let rebuilt = adapter.find_sessions();
+        assert_eq!(session_ids(&rebuilt), ["bad_time", "healthy", "old"]);
+        assert!(
+            rebuilt
+                .iter()
+                .any(|s| s.id == "old" && s.content == "» Legacy")
+        );
+    }
+
+    #[test]
+    fn v1_bad_rows_do_not_hide_healthy_sessions() {
+        let temp = tempdir().unwrap();
+        let (adapter, conn) = v2_adapter(&temp);
+        create_v1_tables(&conn);
+        for id in ["bad_message", "bad_part", "healthy"] {
+            insert_v1_session(&conn, id, "Thread", "Original");
+        }
+        let known = known_from(&adapter.find_sessions());
+        conn.execute_batch(
+            r#"
+            UPDATE session SET time_updated = 1720000005000;
+            UPDATE message SET data = '{' WHERE session_id = 'bad_message';
+            UPDATE part SET data = '{' WHERE session_id = 'bad_part';
+            UPDATE part SET data = '{"type":"text","text":"Updated"}' WHERE session_id = 'healthy';
+        "#,
+        )
+        .unwrap();
+
+        let scan = adapter.find_sessions_incremental(&known);
+        assert!(scan.deleted_ids.is_empty());
+        assert_eq!(session_ids(&scan.new_or_modified), ["healthy"]);
+        assert_eq!(scan.new_or_modified[0].content, "» Updated");
+        let rebuilt = adapter.find_sessions();
+        assert!(
+            rebuilt
+                .iter()
+                .any(|s| s.id == "healthy" && s.content == "» Updated")
+        );
     }
 
     #[test]
