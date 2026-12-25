@@ -8,21 +8,27 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: "Leave empty to release master. Set an existing version (e.g. 2.8.0, without the v prefix) to resume publishing it."
+        description: "Leave empty for a new release. To retry, enter the latest version without v."
         required: false
         default: ''
         type: string
+      publish:
+        description: "Publish all channels or select one (github includes Homebrew)."
+        type: choice
+        default: all
+        options: [all, github, pypi, npm]
 
 # Jobs that release or publish declare their own elevated permissions.
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   commitlint:
+    if: inputs.release_version == ''
     name: Commit Lint
     runs-on: ubuntu-latest
     steps:
@@ -41,12 +47,13 @@ jobs:
         run: npx commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }} --verbose
 
   rust:
+    if: inputs.release_version == ''
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -73,12 +80,13 @@ jobs:
         run: cargo build --locked
 
   nix:
+    if: inputs.release_version == ''
     name: Nix (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","ubuntu-24.04-arm"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-26"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v31.11.1
@@ -86,6 +94,7 @@ jobs:
         run: nix flake check --no-update-lock-file --print-build-logs
 
   npm-package:
+    if: inputs.release_version == ''
     name: npm package
     runs-on: ubuntu-latest
     steps:
@@ -94,6 +103,8 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      - name: Test release retries
+        run: bash .github/test-release.sh
       - name: Test launcher
         run: npm test --prefix npm/fast-resume
       - name: Check package metadata synchronization
@@ -103,80 +114,19 @@ jobs:
       - name: Inspect package contents
         run: npm pack ./npm/fast-resume --dry-run
 
-  python-wheel:
-    name: Python wheel (${{ matrix.platform.name }})
-    runs-on: ${{ matrix.platform.runner }}
-    env:
-      SCCACHE_GHA_CACHE_FROM: ${{ matrix.platform.target }}
-      SCCACHE_GHA_CACHE_TO: ${{ matrix.platform.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - name: macOS (Apple Silicon)
-            runner: macos-26
-            target: aarch64-apple-darwin
-          - name: macOS (Intel)
-            runner: macos-26-intel
-            target: x86_64-apple-darwin
-          - name: Linux (x86_64)
-            runner: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            manylinux: '2014'
-          - name: Linux (ARM64)
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            manylinux: '2014'
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-
-      - name: Build Linux wheel
-        if: runner.os == 'Linux'
-        uses: PyO3/maturin-action@v1
-        with:
-          maturin-version: v1.14.1
-          sccache: true
-          target: ${{ matrix.platform.target }}
-          manylinux: ${{ matrix.platform.manylinux }}
-          args: --release --locked --out dist --compatibility pypi
-
-      - name: Build macOS wheel
-        if: runner.os == 'macOS'
-        uses: PyO3/maturin-action@v1
-        with:
-          maturin-version: v1.14.1
-          sccache: true
-          target: ${{ matrix.platform.target }}
-          args: --release --locked --out dist --compatibility pypi
-
-      - name: Verify wheel installs and runs
-        run: |
-          python -m venv .wheel-test
-          .wheel-test/bin/pip install dist/*.whl
-          .wheel-test/bin/fr --version
-          .wheel-test/bin/fr --help
-          .wheel-test/bin/fast-resume --version
-
   release:
-    name: Release
+    name: Tag release
+    needs: [commitlint, rust, nix, npm-package]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && inputs.release_version == ''
     runs-on: ubuntu-latest
-    needs: [commitlint, rust, nix, npm-package, python-wheel]
-    # Releases only start from a manual run. Pushes to master run CI only.
-    if: github.event_name == 'workflow_dispatch' && (inputs.release_version != '' || github.ref == 'refs/heads/master')
-    # Prevent concurrent releases from racing (would cause "tag already exists" errors)
-    concurrency:
-      group: release
-      cancel-in-progress: false
     permissions:
       contents: write
       issues: write
       pull-requests: write
       id-token: write
     outputs:
-      new_release_version: ${{ steps.check.outputs.version || steps.resume.outputs.version }}
+      version: ${{ steps.tag.outputs.version }}
+      commit: ${{ steps.tag.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -185,116 +135,31 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
-      # The semantic-release prepare step runs cargo update / cargo metadata.
       - uses: dtolnay/rust-toolchain@stable
-        if: inputs.release_version == ''
-      - name: Get latest tag before release
-        if: inputs.release_version == ''
-        id: before
-        run: echo "tag=$(git describe --tags --abbrev=0 2>/dev/null || echo '')" >> "$GITHUB_OUTPUT"
-      - name: Install dependencies
-        if: inputs.release_version == ''
+      - name: Install release tools
         run: npm install -D semantic-release @semantic-release/changelog @semantic-release/git @semantic-release/exec
       - name: Release
-        if: inputs.release_version == ''
+        id: tag
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx semantic-release
-      - name: Check if a new release was created
-        if: inputs.release_version == ''
-        id: check
         run: |
-          git fetch --tags
-          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo '')
-          if [ "$LATEST_TAG" != "${{ steps.before.outputs.tag }}" ] && [ -n "$LATEST_TAG" ]; then
-            echo "version=${LATEST_TAG#v}" >> "$GITHUB_OUTPUT"
+          before=$(git describe --tags --abbrev=0)
+          npx semantic-release
+          tag=$(git describe --tags --abbrev=0)
+          if [[ "$tag" != "$before" ]]; then
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            test "$(git rev-parse "$tag^")" = "$GITHUB_SHA"
+            echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+            echo "commit=$(git rev-parse "$tag^{commit}")" >> "$GITHUB_OUTPUT"
           fi
-      # A run with a version resumes publishing for a tag that semantic-release
-      # already created; downstream publish steps skip artifacts that exist.
-      - name: Resume release from an existing tag
-        if: inputs.release_version != ''
-        id: resume
-        env:
-          VERSION: ${{ inputs.release_version }}
-        run: |
-          if ! git rev-parse -q --verify "refs/tags/v$VERSION" > /dev/null; then
-            echo "Tag v$VERSION does not exist" >&2
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-  build-binaries:
-    name: Build binary (${{ matrix.platform.name }})
-    needs: [release]
-    if: needs.release.outputs.new_release_version != ''
-    runs-on: ${{ matrix.platform.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - name: macOS (Apple Silicon)
-            runner: macos-26
-            archive: macos-arm64
-          - name: macOS (Intel)
-            runner: macos-26-intel
-            archive: macos-x86_64
-          - name: Linux (x86_64)
-            runner: ubuntu-latest
-            archive: linux-x86_64
-          - name: Linux (ARM64)
-            runner: ubuntu-24.04-arm
-            archive: linux-arm64
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: v${{ needs.release.outputs.new_release_version }}
-      - uses: dtolnay/rust-toolchain@stable
-        id: toolchain
-
-      - name: Cache Cargo dependencies and release build output
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-release-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-release-${{ steps.toolchain.outputs.cachekey }}-
-
-      - name: Build binary
-        run: cargo build --release --locked
-
-      - name: Package binary
-        env:
-          VERSION: ${{ needs.release.outputs.new_release_version }}
-          PLATFORM: ${{ matrix.platform.archive }}
-        run: |
-          mkdir -p dist/fr
-          cp target/release/fr dist/fr/fr
-          chmod +x dist/fr/fr
-          ln -sf fr dist/fr/fast-resume
-          tar -czf "dist/fast-resume-${VERSION}-${PLATFORM}.tar.gz" -C dist fr
-
-      - name: Verify binary runs
-        run: |
-          ./dist/fr/fr --version
-          ./dist/fr/fr --help
-
-      - name: Upload to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "v${{ needs.release.outputs.new_release_version }}" \
-            dist/fast-resume-*.tar.gz \
-            --clobber
-
-  build-python-wheels:
-    name: Build PyPI wheel (${{ matrix.platform.name }})
-    needs: [release]
-    if: needs.release.outputs.new_release_version != ''
+  build:
+    name: Build and test (${{ matrix.platform.name }})
+    needs: release
+    # PRs and pushes test the checkout. A new release builds only the tagged commit.
+    if: >-
+      !cancelled() && (github.event_name != 'workflow_dispatch' ||
+      (needs.release.result == 'success' && needs.release.outputs.commit != ''))
     runs-on: ${{ matrix.platform.runner }}
     env:
       SCCACHE_GHA_CACHE_FROM: ${{ matrix.platform.target }}
@@ -303,190 +168,214 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          - name: macOS (Apple Silicon)
+          - name: macos-arm64
             runner: macos-26
             target: aarch64-apple-darwin
-            artifact: python-wheel-macos-arm64
-            npm_package: fast-resume-darwin-arm64
-          - name: macOS (Intel)
+          - name: macos-x86_64
             runner: macos-26-intel
             target: x86_64-apple-darwin
-            artifact: python-wheel-macos-x86_64
-            npm_package: fast-resume-darwin-x64
-          - name: Linux (x86_64)
+          - name: linux-x86_64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             manylinux: '2014'
-            artifact: python-wheel-linux-x86_64
-            npm_package: fast-resume-linux-x64
-          - name: Linux (ARM64)
+          - name: linux-arm64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             manylinux: '2014'
-            artifact: python-wheel-linux-arm64
-            npm_package: fast-resume-linux-arm64
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: v${{ needs.release.outputs.new_release_version }}
+          ref: ${{ needs.release.outputs.commit || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-
-      - name: Build Linux wheel
-        if: runner.os == 'Linux'
-        uses: PyO3/maturin-action@v1
+      # Keep maturin's native platform audit, metadata and SBOM. Compress on Linux.
+      - uses: PyO3/maturin-action@v1
         with:
           maturin-version: v1.14.1
           sccache: true
           target: ${{ matrix.platform.target }}
-          manylinux: ${{ matrix.platform.manylinux }}
-          args: --release --locked --out dist --compatibility pypi
-
-      - name: Build macOS wheel
-        if: runner.os == 'macOS'
-        uses: PyO3/maturin-action@v1
-        with:
-          maturin-version: v1.14.1
-          sccache: true
-          target: ${{ matrix.platform.target }}
-          args: --release --locked --out dist --compatibility pypi
-
-      - name: Verify wheel installs and runs
+          manylinux: ${{ matrix.platform.manylinux || 'auto' }}
+          args: --release --locked --out dist --compatibility pypi --compression-method stored
+      - name: Test native executable and wrapper
         run: |
           python -m venv .wheel-test
-          .wheel-test/bin/pip install dist/*.whl
-          .wheel-test/bin/fr --version
+          .wheel-test/bin/pip install --no-index dist/*.whl
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          test "$(.wheel-test/bin/fr --version)" = "fr $version"
           .wheel-test/bin/fr --help
-          .wheel-test/bin/fast-resume --version
-
+          test "$(.wheel-test/bin/fast-resume --version)" = "fr $version"
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.platform.artifact }}
+          name: build-${{ matrix.platform.name }}
           path: dist/*.whl
           if-no-files-found: error
+          compression-level: 0
 
-      - name: Extract npm binary
-        run: >-
-          python npm/scripts/extract_wheel_binary.py
-          --wheel-dir dist
-          --output npm-binary/${{ matrix.platform.npm_package }}
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: npm-binary-${{ matrix.platform.npm_package }}
-          path: npm-binary/${{ matrix.platform.npm_package }}/
-          if-no-files-found: error
-
-  publish-pypi:
-    name: Publish PyPI wheels
-    needs: [release, build-python-wheels]
-    if: needs.release.outputs.new_release_version != ''
+  package:
+    name: Package and test distributions
+    needs: [release, build]
+    if: "!cancelled() && needs.build.result == 'success'"
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: python-wheel-*
-          path: dist
-          merge-multiple: true
-      - uses: astral-sh/setup-uv@v8.3.2
-      - name: Publish wheels
-        run: uv publish --check-url https://pypi.org/simple/fast-resume/ dist/*.whl
-
-  publish-npm:
-    name: Publish npm package
-    needs: [release, build-python-wheels]
-    if: needs.release.outputs.new_release_version != ''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: v${{ needs.release.outputs.new_release_version }}
+          ref: ${{ needs.release.outputs.commit || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
           package-manager-cache: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: npm-binary-*
-          path: npm-binaries
-      - name: Pack npm packages
+          pattern: build-*
+          path: builds
+      - name: Package all four targets
         env:
-          VERSION: ${{ needs.release.outputs.new_release_version }}
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
-          set -eu
-          mkdir -p npm-dist npm-stage
-          for package_dir in npm/platforms/*; do
-            package=$(basename "$package_dir")
-            cp -R "$package_dir" "npm-stage/$package"
-            cp -R "npm-binaries/npm-binary-$package/bin" "npm-stage/$package/bin"
-            cp LICENSE "npm-stage/$package/LICENSE"
-            chmod +x "npm-stage/$package/bin/fr"
-            npm pack "./npm-stage/$package" --pack-destination npm-dist
-          done
-          cp LICENSE npm/fast-resume/LICENSE
-          npm pack ./npm/fast-resume --pack-destination npm-dist
-          rm npm/fast-resume/LICENSE
-          test -f "npm-dist/fast-resume-$VERSION.tgz"
-      - name: Verify packaged launcher
-        env:
-          VERSION: ${{ needs.release.outputs.new_release_version }}
+          version=${VERSION:-$(node -p "require('./npm/fast-resume/package.json').version")}
+          python3 .github/package.py "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install and test the Linux x64 distributions
         run: |
+          python3 -m venv .wheel-test
+          .wheel-test/bin/pip install --no-index dist/*manylinux*x86_64.whl
           mkdir .npm-test
-          npm install --prefix .npm-test --omit=optional \
-            "./npm-dist/fast-resume-$VERSION.tgz"
+          npm install --prefix .npm-test --ignore-scripts --no-audit --omit=optional \
+            "./dist/fast-resume-$VERSION.tgz"
           mkdir .npm-test/node_modules/fast-resume-linux-x64
-          tar -xzf "./npm-dist/fast-resume-$VERSION-linux-x64.tgz" \
-            -C .npm-test/node_modules/fast-resume-linux-x64 \
-            --strip-components=1
-          .npm-test/node_modules/.bin/fr --version
-          .npm-test/node_modules/.bin/fast-resume --help
-      - name: Publish native variants, then launcher
-        env:
-          VERSION: ${{ needs.release.outputs.new_release_version }}
-        run: |
-          set -eu
-          publish_if_missing() {
-            package_version=$1
-            tarball=$2
-            tag=$3
-            if npm view "fast-resume@$package_version" version >/dev/null 2>&1; then
-              echo "fast-resume@$package_version is already published"
-            else
-              npm publish "./$tarball" --access public --provenance --tag "$tag"
-            fi
-          }
-
-          for package_dir in npm/platforms/*; do
-            package_alias=$(basename "$package_dir")
-            variant=${package_alias#fast-resume-}
-            publish_if_missing \
-              "$VERSION-$variant" \
-              "npm-dist/fast-resume-$VERSION-$variant.tgz" \
-              native
+          tar -xzf "dist/fast-resume-$VERSION-linux-x64.tgz" \
+            -C .npm-test/node_modules/fast-resume-linux-x64 --strip-components=1
+          tar -xzf "dist/fast-resume-$VERSION-linux-x86_64.tar.gz"
+          for dir in .wheel-test/bin .npm-test/node_modules/.bin fr; do
+            test "$("$dir/fr" --version)" = "fr $VERSION"
+            "$dir/fast-resume" --help
           done
-          publish_if_missing "$VERSION" "npm-dist/fast-resume-$VERSION.tgz" latest
+          sha256sum dist/*
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: release-${{ needs.release.outputs.commit }}
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  bundle:
+    name: Locate original release packages
+    needs: [release, package]
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' &&
+      (inputs.release_version != '' || needs.package.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      artifact: ${{ steps.find.outputs.artifact }}
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.release_version || needs.release.outputs.version }}
+          COMMIT: ${{ needs.release.outputs.commit }}
+        run: bash .github/find-release.sh
+
+  publish-archives:
+    name: Publish GitHub archives
+    needs: bundle
+    if: >-
+      !cancelled() && needs.bundle.result == 'success' &&
+      (inputs.publish == 'all' || inputs.publish == 'github')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - &download
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.bundle.outputs.run }}
+          name: ${{ needs.bundle.outputs.artifact }}
+          path: dist
+      - name: Upload missing archives without replacing existing files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.bundle.outputs.version }}
+        run: bash .github/publish-archives.sh
 
   update-homebrew:
     name: Update Homebrew formula
-    needs: [release, build-binaries]
-    if: needs.release.outputs.new_release_version != ''
+    needs: [bundle, publish-archives]
+    if: "!cancelled() && needs.publish-archives.result == 'success'"
     runs-on: ubuntu-latest
     steps:
+      # A rerun of this job can reuse the output of an older successful bundle job.
+      - name: Verify the release is still current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.bundle.outputs.version }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "v$VERSION"
       - name: Notify homebrew-tap
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.bundle.outputs.version }}
         run: |
           gh api repos/angristan/homebrew-tap/dispatches \
             -f event_type=update-formula \
             -f "client_payload[formula]=fast-resume" \
-            -f "client_payload[version]=${{ needs.release.outputs.new_release_version }}"
+            -f "client_payload[version]=$VERSION"
+
+  publish-pypi:
+    name: Publish PyPI wheels
+    needs: bundle
+    if: >-
+      !cancelled() && needs.bundle.result == 'success' &&
+      (inputs.publish == 'all' || inputs.publish == 'pypi')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - *download
+      - uses: astral-sh/setup-uv@v8.3.2
+      - name: Publish wheels
+        run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/fast-resume/ dist/*.whl
+
+  publish-npm:
+    name: Publish npm package
+    needs: bundle
+    if: >-
+      !cancelled() && needs.bundle.result == 'success' &&
+      (inputs.publish == 'all' || inputs.publish == 'npm')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - *download
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Publish native variants, then launcher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.bundle.outputs.version }}
+        run: bash .github/publish-npm.sh "$VERSION"

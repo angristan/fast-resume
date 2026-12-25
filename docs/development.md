@@ -76,17 +76,29 @@ The Nix flake builds directly from the repository source and committed
 `Cargo.lock`. Its package version comes from `Cargo.toml`, so release commits do
 not need a separate Nix version bump. CI checks the package on Linux and macOS.
 
-`maturin` builds PyPI wheels containing the Rust binary and compatibility commands. The same wheel builds supply npm's native variants. All variants use the `fast-resume` package name with platform prerelease versions such as `2.7.0-linux-x64`. The launcher selects one through an npm alias in `optionalDependencies`; it does not download code from an install script.
+Each native runner builds `fr` once with Maturin, which checks platform compatibility and writes an uncompressed wheel. The runner installs it and tests both commands. The Linux builds use manylinux2014 (glibc 2.17).
 
-Release automation also builds standalone macOS and Linux archives and dispatches the Homebrew formula update. Pull-request CI builds and installs wheels for macOS ARM64/Intel and Linux ARM64/x86_64. Pushes to `master` run CI only. Release and publishing jobs run only from a manual workflow run.
+A Linux job compresses the wheels, preserving their metadata, SBOMs and file contents. It copies each wheel's `fr` into the corresponding GitHub archive and npm package. Homebrew uses the GitHub archives. The npm launcher selects a native version such as `2.7.0-linux-x64` through an alias in `optionalDependencies`.
+
+Pull requests and pushes to `master` run the native builds and packaging tests without publishing. To test retry logic locally with simulated registries, run `bash .github/test-release.sh` on Linux with `jq` and OpenSSL.
 
 ### Releasing
 
-To release, run the CI workflow manually on `master` (Actions → CI → Run workflow, or `gh workflow run CI --ref master`) and leave the version empty. semantic-release then picks the next version from the Conventional Commits merged since the last tag, updates `CHANGELOG.md` and the package versions, tags the release, and the publishing jobs run. If no commit since the last tag calls for a release, the run publishes nothing.
+Run `gh workflow run CI --ref master` with the default inputs. After Linux checks pass, semantic-release chooses the next version from the Conventional Commits, updates the changelog and package versions, and creates the tag. If there is no new version, the workflow stops.
+
+The four native builds use the tagged commit. After packaging and Linux smoke tests, Actions saves all 13 files together as `release-<tag commit SHA>`. GitHub, PyPI and npm publish independently from that bundle. The GitHub job checks existing archive hashes and uploads missing files. Homebrew runs after all archives are available. npm waits for the four native versions to appear in the registry before publishing the launcher.
 
 ### Resuming a partial release
 
-If a publish job fails after semantic-release has created the tag, run the CI workflow manually (Actions → CI → Run workflow) with the release version, for example `2.8.0`. The run rebuilds the artifacts from the tag and retries every publish step. Publishing is idempotent: npm skips versions that already exist, `uv publish` checks PyPI before uploading, and release-asset uploads overwrite.
+If a build or packaging job failed before the bundle was saved, use **Re-run failed jobs** on the original run. This reuses successful builds. Avoid **Re-run all jobs**.
+
+Once the bundle exists, retry a channel from `master` with the latest release version (without `v`):
+
+```bash
+gh workflow run CI --ref master -f release_version=2.18.0 -f publish=npm
+```
+
+Choose `npm`, `pypi`, `github` (includes Homebrew), or `all` (default). The retry skips compilation and packaging. It requires the original manual run's unexpired bundle and stops if an existing file differs. Older releases, including 2.17.1, have no such bundle. If it is missing or expired, investigate before rebuilding: a new binary can invalidate published checksums.
 
 ### npm publishing setup
 
