@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="750" height="476" viewBox="-10 -10 750 476" role="img" aria-labelledby="name">
+  <title id="name">fast-resume: a winged terminal with a return arrow</title>
+  <defs>
+    <path id="box" d="M140 123Q143 100 177 98L390 82L528 136Q551 143 553 167L572 347Q575 374 540 385L410 436L159 413Q115 410 120 374Z"/>
+    <path id="feather" d="M425 218C447 91 570 109 710 19Q700 73 648 113L694 100Q680 145 622 179L655 175Q631 237 490 266Q452 266 425 245Z"/>
+    <path id="far" d="M200 225Q126 210 88 159L111 159Q62 135 50 98L76 105Q29 73 18 31Q110 72 207 79L289 177Z"/>
+  </defs>
+  <g fill="#fff8e4" stroke="#fff8e4" stroke-width="31" stroke-linejoin="round">
+    <use href="#far"/>
+    <use href="#box"/>
+    <use href="#feather"/>
+  </g>
+  <use href="#far" fill="#1b1f26"/>
+  <path fill="#fff8e4" d="M51 63Q116 92 160 94L136 111Q86 101 51 63Z M79 119L153 137L147 159Q106 146 79 119Z"/>
+  <use href="#box" fill="#1b1f26"/>
+  <path fill="#9196a0" d="M411 107L528 154L552 354L448 396Z"/>
+  <path fill="#fff0d6" d="M160 144Q161 117 189 116L370 105Q396 103 398 133L420 384Q423 416 393 413L170 394Q139 392 141 360Z"/>
+  <path fill="#1b1f26" d="M184 171Q186 148 214 146L341 141Q373 140 375 170L383 280Q385 310 359 310L201 307Q171 307 174 276Z"/>
+  <path d="M210 181L241 209L209 237M254 236H289" stroke="#78d2ff" stroke-width="16" fill="none"/>
+  <path d="M265 174H299C365 174 362 271 304 271H255" stroke="#e09646" stroke-width="16" fill="none"/>
+  <path fill="#e09646" d="M217 271L258 250V292Z"/>
+  <path fill="#1b1f26" d="M309 351L388 355V369L309 365Z"/>
+  <circle cx="185" cy="351" r="10" fill="#1b1f26"/>
+  <path stroke="#1b1f26" stroke-width="10" d="M474 333L526 315M476 350L528 332"/>
+  <use href="#feather" fill="#1b1f26"/>
+  <path fill="#fff8e4" d="M443 198Q475 146 566 119Q635 97 677 62Q616 150 443 198Z M453 217Q582 177 657 134Q595 205 453 217Z M467 234Q560 225 619 200Q572 245 467 234Z"/>
+</svg>

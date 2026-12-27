@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.png" alt="fast-resume" width="120" height="120">
+  <img src="assets/logo.png" alt="fast-resume" width="180">
 </p>
 
 # fast-resume
