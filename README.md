@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo.png" alt="fast-resume" width="180">
+  <img src="assets/logo.png" width="202" height="128" alt="">
 </p>
 
-# fast-resume
+<h1 align="center">fast-resume</h1>
 
 Search and resume conversations across Claude Code, Codex, Pi, and more, all from one terminal UI.
 
