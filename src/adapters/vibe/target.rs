@@ -323,12 +323,7 @@ fn summary_matches_record(
             i128::from(record_meta.mtime()) * 1_000_000_000 + i128::from(record_meta.mtime_nsec());
         let ctime_ns =
             i128::from(record_meta.ctime()) * 1_000_000_000 + i128::from(record_meta.ctime_nsec());
-        if summary.snapshot_mtime_ns != Some(mtime_ns)
-            || summary.snapshot_ctime_ns != Some(ctime_ns)
-        {
-            return false;
-        }
-        true
+        summary.snapshot_mtime_ns == Some(mtime_ns) && summary.snapshot_ctime_ns == Some(ctime_ns)
     }
     #[cfg(not(unix))]
     {
