@@ -15,6 +15,7 @@ use super::shared::{
 };
 use super::{Adapter, IncrementalScan, KnownSessions, SessionCallback};
 
+mod target;
 mod unified;
 
 use unified::{AUTO_APPROVE_AGENT, UnifiedParse};
@@ -101,11 +102,36 @@ impl Adapter for VibeAdapter {
     }
 
     fn raw_stats(&self) -> RawAdapterStats {
-        raw_stats_for_tree(self.name(), &self.sessions_dir, "jsonl")
+        let mut stats = raw_stats_for_tree(self.name(), &self.sessions_dir, "jsonl");
+        let target_records = self.target_record_stats();
+        stats.file_count += target_records.0;
+        stats.total_bytes += target_records.1;
+        stats
     }
 }
 
 impl VibeAdapter {
+    fn target_record_stats(&self) -> (usize, u64) {
+        let unified_dir = self.sessions_dir.join(unified::UNIFIED_DIRNAME);
+        let Ok(entries) = fs::read_dir(unified_dir) else {
+            return (0, 0);
+        };
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        for entry in entries.filter_map(Result::ok) {
+            let target_dir = entry.path().join("target");
+            for name in ["session.record.json", "session.json"] {
+                if let Ok(meta) = fs::metadata(target_dir.join(name))
+                    && meta.is_file()
+                {
+                    files += 1;
+                    bytes += meta.len();
+                }
+            }
+        }
+        (files, bytes)
+    }
+
     fn incremental(
         &self,
         known: &KnownSessions,

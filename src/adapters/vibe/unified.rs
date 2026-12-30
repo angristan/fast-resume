@@ -36,6 +36,7 @@ use crate::model::{Session, file_mtime_seconds, file_timestamp, truncate_title};
 use super::super::shared::{
     IncrementalParse, SessionFileScan, string_at, timestamp_from_ms, value_i64_at,
 };
+use super::target;
 
 /// Directory, relative to the Vibe session root, that holds unified sessions.
 pub(super) const UNIFIED_DIRNAME: &str = "unified";
@@ -227,14 +228,42 @@ pub(super) fn scan_session_dirs(sessions_dir: &Path) -> Option<SessionFileScan> 
         if session_id.starts_with('.') || !path.is_dir() {
             continue;
         }
-        // A folder without `CURRENT` has no published generation yet.
-        if !path.join("CURRENT").is_file() {
-            continue;
-        }
-        let mtime = session_mtime(&path);
+        // A folder without `CURRENT` or `target/session.json` has no published
+        // session store yet. Treat unreadable probes as an incomplete scan so
+        // previously indexed sessions are retained.
+        let mtime = match probe_current_file(&path) {
+            Some(true) => session_mtime(&path),
+            Some(false) => match target::probe_target_session_dir(&path) {
+                target::TargetPresence::Present => target::session_mtime(&path),
+                target::TargetPresence::Absent => continue,
+                target::TargetPresence::Unreadable => {
+                    complete = false;
+                    continue;
+                }
+            },
+            None => {
+                complete = false;
+                continue;
+            }
+        };
         sessions.insert(session_id.to_string(), (path, mtime));
     }
     Some((sessions, complete))
+}
+
+fn probe_current_file(session_dir: &Path) -> Option<bool> {
+    match fs::metadata(session_dir.join("CURRENT")) {
+        Ok(meta) => Some(meta.is_file()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Some(false)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Change marker for incremental refresh. Vibe rewrites `CURRENT` when it
@@ -252,6 +281,9 @@ pub(super) fn session_mtime(session_dir: &Path) -> f64 {
 }
 
 pub(super) fn parse_session(agent: &'static str, session_dir: &Path) -> UnifiedParse {
+    if !session_dir.join("CURRENT").is_file() && target::is_target_session_dir(session_dir) {
+        return target::parse_session(agent, session_dir);
+    }
     let StoredSession {
         session_id,
         runtime,

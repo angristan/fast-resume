@@ -241,6 +241,65 @@ fn write_vibe_unified_session(home: &Path, id: &str, directory: &str, prompt: &s
     .unwrap();
 }
 
+/// Minimal Vibe target-runtime (`session_api`) store under `unified/<id>/target/`.
+fn write_vibe_target_session(home: &Path, id: &str, directory: &str, prompt: &str) {
+    let session_dir = home.join(".vibe/logs/session/unified").join(id);
+    let target_dir = session_dir.join("target");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("session.json"), "{}").unwrap();
+    let session_obj = json!({
+        "id": id,
+        "rootSessionId": id,
+        "parentSessionId": null,
+        "title": null,
+        "status": "waiting",
+        "createdAt": 1_798_620_000_000_i64,
+        "updatedAt": 1_798_621_000_000_i64,
+        "archivedAt": null,
+    });
+    fs::write(
+        target_dir.join("session.summary.json"),
+        json!({
+            "sessionId": id,
+            "session": session_obj,
+            "hasChildren": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        target_dir.join("session.record.json"),
+        json!({
+            "sessionId": id,
+            "state": {
+                "session": session_obj,
+                "history": {
+                    "items": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "text", "text": prompt}],
+                        },
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Target reply"}],
+                        },
+                    ]
+                }
+            },
+            "agentConfig": {"workdir": directory},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        target_dir.join("pins.json"),
+        json!({"agent_name": "auto-approve"}).to_string(),
+    )
+    .unwrap();
+}
+
 fn write_jsonl(path: &Path, rows: &[Value]) {
     fs::write(
         path,
@@ -677,6 +736,37 @@ fn lists_vibe_unified_sessions() {
             "auto-approve",
             "--resume",
             "78d0ee76-eab3-2b24-2ce9-bcea786ae55b"
+        ])
+    );
+}
+
+#[test]
+fn lists_vibe_target_sessions() {
+    let temp = TempDir::new().unwrap();
+    write_vibe_target_session(
+        temp.path(),
+        "034935bd-fb00-f551-9513-3d70314ddb06",
+        "/repo/vibe-target",
+        "Vibe target binary coverage",
+    );
+
+    let (stdout, stderr) = assert_success(run_fr(temp.path(), &["--json", "target reply"]));
+
+    assert!(stderr.is_empty());
+    let payload: Value = serde_json::from_str(&stdout).unwrap();
+    let sessions = payload["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["agent"], "vibe");
+    assert_eq!(sessions[0]["title"], "Vibe target binary coverage");
+    assert_eq!(sessions[0]["directory"], "/repo/vibe-target");
+    assert_eq!(
+        sessions[0]["resume_command"],
+        json!([
+            "vibe",
+            "--agent",
+            "auto-approve",
+            "--resume",
+            "034935bd-fb00-f551-9513-3d70314ddb06"
         ])
     );
 }
