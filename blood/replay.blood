@@ -1,0 +1,278 @@
+namespace fr
+
+// VS Code records SET, PUSH (optionally with truncation), and DELETE
+// mutations after a snapshot. Move each child out of its slot while descending.
+// A failed mutation discards the whole replay, so no rollback is needed.
+priv fn mutation(move node: std.json.Value, path: std.json.Value, depth: u64, op: u64,
+    move value: std.json.Value, truncate: Option<u64>)
+    -> std.json.Value fails { bsqlite.Error } {
+    if depth > 64 { fail bsqlite.Error.Mismatch }
+    if depth == path.len() {
+        if op == 3 { return .Null }
+        if op == 1 { return move value }
+        if op != 2 { fail bsqlite.Error.Mismatch }
+        let list = if node.is_null() { std.json.Value.List { items: std.buf.new<std.json.Value>() } } else { move node }
+        let .List { items } = move list else { fail bsqlite.Error.Mismatch }
+        if truncate is .Some(n) { items.truncate(n) }
+        if !value.is_null() {
+            let .List { items: pushed } = move value else { fail bsqlite.Error.Mismatch }
+            for j in 0..pushed.len() {
+                items.push(std.mem.replace(mut pushed[j], std.json.Value.Null))
+            }
+        }
+        return .List { items }
+    }
+    let .Some(key) = path.at_view(depth) else { fail bsqlite.Error.Mismatch }
+    if key.as_u64() is .Some(index) {
+        let .List { items } = move node else { fail bsqlite.Error.Mismatch }
+        if index >= items.len() { fail bsqlite.Error.Mismatch }
+        let child = std.mem.replace(mut items[index], std.json.Value.Null)
+        items.set(index, mutation(move child, path, depth + 1, op, move value, truncate)?)
+        return .List { items }
+    }
+    let .Some(name) = key.as_str() else { fail bsqlite.Error.Mismatch }
+    let .Object { keys, values } = move node else { fail bsqlite.Error.Mismatch }
+    for i in 0..keys.len() {
+        if keys.get(i) == name {
+            let child = std.mem.replace(mut values[i], std.json.Value.Null)
+            values.set(i, mutation(move child, path, depth + 1, op, move value, truncate)?)
+            return .Object { keys, values }
+        }
+    }
+    keys.push(move name)
+    values.push(mutation(.Null, path, depth + 1, op, move value, truncate)?)
+    .Object { keys, values }
+}
+
+fn vscode_log(text: str) -> std.json.Value fails { bsqlite.Error } {
+    let state = std.json.Value.Null
+    let torn = false
+    for line in text.lines_views() {
+        if line.trim_view() == "" { continue }
+        if torn { fail .Mismatch }
+        let .Some(row) = (try parse_row(line)).ok() else {
+            if state.is_null() { fail .Mismatch }
+            torn = true
+            continue
+        }
+        let .Some(kind) = row.get_view("kind") else { fail bsqlite.Error.Mismatch }
+        let .Some(op) = kind.as_u64() else { fail bsqlite.Error.Mismatch }
+        if op > 3 { fail bsqlite.Error.Mismatch }
+        let .Object { keys, values } = move row else { fail bsqlite.Error.Mismatch }
+        // As with Value.get_view, the last occurrence of each field wins.
+        let payload = keys.len()
+        let key = keys.len()
+        let truncate: Option<u64> = .None
+        for j in 0..keys.len() {
+            if keys.get(j) == "v" { payload = j }
+            if keys.get(j) == "k" { key = j }
+            if keys.get(j) == "i" { truncate = values.get(j).as_u64() }
+        }
+        let value = if payload < values.len() {
+            std.mem.replace(mut values[payload], std.json.Value.Null)
+        } else {
+            if op == 0 { fail bsqlite.Error.Mismatch }
+            std.json.Value.Null
+        }
+        if op == 0 {
+            state = move value
+            continue
+        }
+        if key >= values.len() { fail bsqlite.Error.Mismatch }
+        let path = values.get(key)
+        if path.len() == 0 { continue }
+        let .Some(root) = path.at_view(0) else { fail bsqlite.Error.Mismatch }
+        let name = root.as_str() ?? ""
+        if name != "requests" && name != "customTitle" && name != "sessionId" && name != "lastMessageDate" && name != "creationDate" { continue }
+        state = mutation(move state, path, 0, op, move value, truncate)?
+    }
+    state
+}
+
+priv struct KimiEntry {
+    texts: Vec<str> = []
+    user: bool = false
+    counted: bool = false
+    anchor: bool = false
+    summary: bool = false
+}
+
+priv fn kimi_shell_input(raw: str) -> str {
+    let open = "<bash-input>"
+    let .Some(at) = (try raw.find(open)).ok() else { return raw.clone() }
+    let start = at + open.len
+    let .Some(end) = (try raw.find_from("</bash-input>", start)).ok() else { return raw.clone() }
+    raw[start..end].trim().replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+priv fn kimi_parts(msg: std.json.Value, shell: bool) -> Vec<str> fails { bsqlite.Error } {
+    let texts: Vec<str> = []
+    let .Some(parts) = msg.get_view("content") else { return texts }
+    if parts.is_null() { return texts }
+    if parts.as_str() is .Some(raw) {
+        let text = if shell { kimi_shell_input(raw) } else { move raw }
+        if text != "" { texts.push(move text) }
+        return texts
+    }
+    if !parts.is_array() { fail .Mismatch }
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { fail .Mismatch }
+        let text = if part.as_str() is .Some(s) { s } else {
+            let kind = part_kind(part)?
+            if kind != "" && kind != "text" && kind != "input_text" && kind != "output_text" { continue }
+            if part.get_view("text") is .Some(v) && !v.is_null() { message_text(part, "text")? }
+            else { message_text(part, "input_text")? }
+        }
+        if shell { text = kimi_shell_input(text) }
+        if text != "" { texts.push(move text) }
+    }
+    texts
+}
+
+// Never fall back to expanded content when invocation metadata is incomplete.
+priv fn kimi_command(origin: std.json.Value, skill: bool, slash: bool) -> str fails { bsqlite.Error } {
+    let command = ""
+    if skill {
+        let name = strict_field(origin, "skillName")?.trim()
+        if name == "" { fail .Mismatch }
+        if !slash { return "Activated skill: $name" }
+        command = "/$name"
+    } else {
+        let plugin = strict_field(origin, "pluginId")?.trim()
+        let name = strict_field(origin, "commandName")?.trim()
+        if plugin == "" || name == "" { fail .Mismatch }
+        command = "/${plugin}:$name"
+    }
+    let key = if skill { "skillArgs" } else { "commandArgs" }
+    let args = message_text(origin, key)?.trim()
+    if args != "" { command.push(" $args") }
+    command
+}
+
+priv fn kimi_message(msg: std.json.Value) -> Option<KimiEntry> fails { bsqlite.Error } {
+    let role = adapter_tag(msg, "role")?
+    if role.trim() == "" { fail .Mismatch }
+    let _ = strict_field(msg, "type")?
+    if role != "user" && role != "assistant" { return .None }
+    let user = role == "user"
+    let source = ""
+    if msg.get_view("origin") is .Some(origin) && !origin.is_null() {
+        source = adapter_tag(origin, "kind")?
+        if source == "injection" { return .None }
+        if source == "skill_activation" || source == "plugin_command" {
+            let slash = strict_field(origin, "trigger")? == "user-slash"
+            let command = kimi_command(origin, source == "skill_activation", slash)?
+            return .Some(KimiEntry { texts: [command], user, counted: user && slash, anchor: user && slash })
+        }
+        if source == "shell_command" {
+            let phase = strict_field(origin, "phase")?
+            if phase == "output" { return .None }
+            if phase != "input" { fail .Mismatch }
+            return .Some(KimiEntry { texts: kimi_parts(msg, true)?, user, counted: user })
+        }
+    }
+    let anchor = user && (source == "" || source == "user")
+    return .Some(KimiEntry { texts: kimi_parts(msg, false)?, user, counted: anchor, anchor, summary: source == "compaction_summary" })
+}
+
+priv fn kimi_summary(row: std.json.Value) -> str fails { bsqlite.Error } {
+    if row.get_view("summary") is .Some(summary) && !summary.is_null() {
+        if summary.as_str() is .Some(text) { return text }
+        if !summary.is_object() { fail .Mismatch }
+        if row.get_view("contextSummary") is .Some(v) && !v.is_null() { return message_text(row, "contextSummary")? }
+        return std.text.join(kimi_parts(summary, false)?, "")
+    }
+    message_text(row, "contextSummary")?
+}
+
+fn kimi_rows(mut doc: Document, text: str, fallback: str) -> bool fails { bsqlite.Error } {
+    let turns: Vec<KimiEntry> = []
+    let steps = Map.new<str, u64>()
+    let pending = Set.new<str>()
+    // Appends during tool calls remain provisional until all results arrive
+    // or the next step starts. A reset discards them before applying undo.
+    let committed = 0u64
+    let floor = 0u64
+    let use_fallback = true
+    let projected = false
+    let health = LogHealth {}
+    for line in text.lines_views() {
+        if line.trim_view() == "" { continue }
+        let .Some(row) = log_row(line, mut health) else { continue }
+        let kind = part_kind(row)?
+        if kind == "context.append_message" {
+            let .Some(msg) = row.get_view("message") else { fail .Mismatch }
+            let .Some(entry) = kimi_message(msg)? else { continue }
+            if entry.counted {
+                // lastPrompt can repeat a user invocation's expanded template
+                // or shell wrapper. Output and automatic actions are not prompts.
+                let source = nested(msg, "origin", "kind")
+                projected = source == "skill_activation" || source == "plugin_command" || source == "shell_command"
+                if !entry.texts.is_empty() { use_fallback = true }
+            }
+            turns.push(move entry)
+        } else if kind == "context.append_loop_event" && row.get_view("event") is .Some(event) {
+            let action = part_kind(event)?
+            if action == "step.begin" {
+                pending = Set.new<str>()
+                let id = field(event, "uuid")
+                if id != "" {
+                    steps.insert(move id, turns.len())
+                    turns.push(KimiEntry { texts: [""] })
+                }
+            } else if action == "step.end" {
+                let _ = steps.remove(field(event, "uuid"))
+            } else if action == "tool.call" && steps.contains(field(event, "stepUuid")) {
+                let id = field(event, "toolCallId")
+                if id != "" { let _ = pending.insert(move id) }
+            } else if action == "tool.result" {
+                let _ = pending.remove(field(event, "toolCallId"))
+            } else if action == "content.part" && steps.lookup(field(event, "stepUuid")) is .Some(index) &&
+                event.get_view("part") is .Some(part) && part_kind(part)? == "text" {
+                turns[index].texts[0].push(message_text(part, "text")?)
+            }
+        } else if kind == "context.clear" || kind == "context.apply_compaction" || kind == "context.undo" {
+            // A skipped row may be the anchor this operation refers to.
+            if health.damaged { fail .Mismatch }
+            turns.truncate(committed)
+            steps.clear()
+            pending = Set.new<str>()
+            if kind == "context.clear" {
+                use_fallback = false
+                floor = turns.len()
+            } else if kind == "context.apply_compaction" {
+                turns.push(KimiEntry { texts: [kimi_summary(row)?], user: true, summary: true })
+            } else {
+                let .Some(value) = row.get_view("count") else { fail .Mismatch }
+                let .Some(count) = value.as_i64() else { fail .Mismatch }
+                if count > 0 { use_fallback = false }
+                while count > 0 && turns.len() > floor {
+                    if turns[turns.len() - 1].summary { break }
+                    let .Some(turn) = (try turns.pop()).ok() else { fail .Mismatch }
+                    if turn.anchor { count -= 1 }
+                }
+            }
+        }
+        if pending.len() == 0 { committed = turns.len() }
+    }
+    if health.torn { fail .Mismatch }
+    // A partial log must not erase a session whose only prompt is still pending.
+    let deferred = turns.len() > committed
+    turns.truncate(committed)
+    let allow = use_fallback && !projected && fallback.trim() != ""
+    if doc.title == "" && allow { doc.title = short_title(fallback) }
+    for turn in turns {
+        if turn.counted && !turn.texts.is_empty() {
+            doc.has_user = true
+            doc.turns += 1
+            if doc.title == "" { doc.title = short_title(turn.texts[0]) }
+        }
+        for part in turn.texts {
+            if part == "" { continue }
+            append_message(mut doc, part, turn.user)
+        }
+    }
+    if !doc.has_user && (health.damaged || deferred || (use_fallback && !allow)) { fail .Mismatch }
+    if !doc.has_user && allow { add_text(mut doc, fallback, true) }
+    doc.has_user
+}

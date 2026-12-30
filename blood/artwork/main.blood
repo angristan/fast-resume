@@ -1,0 +1,196 @@
+namespace artwork
+
+priv fn be32(data: [u8], at: u64) -> u32 {
+    let high = (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16)
+    high | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+// The decoder checks critical chunks. Also protect ancillary data such as tRNS.
+priv fn valid_checksums(data: [u8]) -> bool {
+    let at: u64 = 8
+    while at < data.len() {
+        if data.len() - at < 12 { return false }
+        let size = be32(data, at).to_u64()
+        if size > data.len() - at - 12 { return false }
+        let end = at + 8 + size
+        if std.hash.crc32_from(0, data[at + 4..end]) != be32(data, end) { return false }
+        at = end + 4
+    }
+    true
+}
+
+// Round to the nearest of four levels. The interval is 85, so ties are impossible.
+priv fn level(channel: u8) -> u64 { (channel.to_u64() + 42) / 85 }
+
+priv fn sample(pixels: [u8], at: u64) -> u64 {
+    if pixels[at + 3] < 96 { return 64 }
+    level(pixels[at]) * 16 + level(pixels[at + 1]) * 4 + level(pixels[at + 2])
+}
+
+priv fn sixel(pixels: [u8], side: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let colors: Vec<u64> = []
+    let palette: Vec<u64> = []
+    for y in 0..side {
+        for x in 0..side {
+            let color = sample(pixels, (y * side + x) * 4)
+            colors.push(color)
+            if color != 64 && !palette.contains(color) {
+                let r = color / 16 * 100 / 3
+                let g = color / 4 % 4 * 100 / 3
+                let b = color % 4 * 100 / 3
+                out.push_str("#${palette.len()};2;$r;$g;$b")
+                palette.push(color)
+            }
+        }
+    }
+
+    // Each color plane covers six rows, with the top row in the low bit.
+    let line = std.bytes.Bytes.new()
+    for band in 0..(side / 6) {
+        if band > 0 { out.push_byte(45) }
+        let first = true
+        for n in 0..palette.len() {
+            line.clear()
+            let visible = false
+            for x in 0..side {
+                let bits: u64 = 0
+                for i in 0..6 {
+                    if colors[(band * 6 + i) * side + x] == palette[n] {
+                        bits = bits | (1u64 << i)
+                    }
+                }
+                if bits != 0 { visible = true }
+                line.push_byte((63 + bits).to_u8())
+            }
+            if visible {
+                if !first { out.push_byte(36) }
+                first = false
+                out.push_str("#$n")
+                out.push_bytes(line.view_of())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn valid_agent(name: str) -> bool {
+    if name.is_empty() || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 45 { return false }
+    }
+    true
+}
+
+// Sixel planes contain printable ASCII, including Blood interpolation markers.
+priv fn push_sixel(mut source: std.bytes.Bytes, band: u64, line: [u8]) {
+    source.push_str("        if bands == $band { return \"")
+    for i in 0..line.len() {
+        let b = line[i]
+        if b == 36 {
+            source.push_str("\\x24")
+        } else {
+            if b == 34 || b == 92 { source.push_byte(92) }
+            source.push_byte(b)
+        }
+    }
+    source.push_str("\" }\n")
+}
+
+priv fn convert(path: str, mut source: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    if data.len() < 33 || data[24] != 8 || data[28] != 0 { return false }
+    if data[25] != 3 && data[25] != 4 && data[25] != 6 { return false }
+    if !valid_checksums(data) { return false }
+    let caps = image.Caps { max_pixels: 4096 }
+    let .Some(logo) = (try image.png_decode(data, caps, .Libpng)).ok() else { return false }
+    if logo.w != 64 || logo.h != 64 || logo.pixels.len() != 16384 { return false }
+    let dest = path[0..path.len() - 4].clone()
+    // Match the Rust picker's vertical compensation and centered crop.
+    let .Some(tall) = (try image.resize(logo, 64, 70)).ok() else { return false }
+    let corrected = image.Image { w: 64, h: 64, pixels: tall.pixels.slice(3 * 256, 67 * 256) }
+    let .Some(preview) = (try image.png_encode(corrected)).ok() else { return false }
+    std.sys.Fs.write("$dest.large", preview)?
+    if !source.is_empty() {
+        let encoded = std.enc.base64_str(preview.view_of(), .Standard)
+        source.push_str("        if bands == 0 && large { return \"$encoded\" }\n")
+    }
+
+    // One printable line per sixel size, in whole bands of six pixels.
+    let variants = std.bytes.Bytes.new()
+    for band in 1..=10 {
+        let side: u64 = band * 6
+        let .Some(scaled) = (try image.resize(corrected, side.to_u32(), side.to_u32())).ok() else { return false }
+        if side == 18 {
+            let .Some(small) = (try image.png_encode(scaled)).ok() else { return false }
+            std.sys.Fs.write("$dest.small", small)?
+            if !source.is_empty() {
+                let encoded = std.enc.base64_str(small.view_of(), .Standard)
+                source.push_str("        if bands == 0 { return \"$encoded\" }\n")
+            }
+        }
+        let line = sixel(scaled.pixels, side)
+        if !source.is_empty() { push_sixel(mut source, band, line.view_of()) }
+        variants.push_bytes(line.view_of())
+        variants.push_byte(10)
+    }
+    std.sys.Fs.write("$dest.six", std.bytes.Bytes.into_vec(move variants))?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 1 && args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: artwork DIRECTORY [app/embedded.blood]")
+            return 2
+        }
+        let entries = try { std.sys.Fs.list(args[0])? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("artwork: cannot list ${args[0]}")
+                return 1
+            }
+        }
+        let names: Vec<str> = []
+        for item in entries {
+            if !item.name.ends_with(".png") { continue }
+            let name = item.name[0..item.name.len() - 4].clone()
+            if args.len() == 2 && !valid_agent(name) {
+                std.sys.Stdio.eprintln("artwork: invalid agent PNG filename")
+                return 1
+            }
+            names.push(move name)
+        }
+        names.sort()
+        let source = std.bytes.Bytes.new()
+        if args.len() == 2 {
+            source.push_str("namespace fr\n\npriv fn embedded_logo(agent: str, bands: u64, large: bool) -> str {\n")
+        }
+        for name in names {
+            let path = std.path.join(args[0], "$name.png")
+            if args.len() == 2 { source.push_str("    if agent == \"$name\" {\n") }
+            let valid = try { convert(path, mut source)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("artwork: I/O error converting $path")
+                    return 1
+                }
+            }
+            if !valid {
+                std.sys.Stdio.eprintln("artwork: expected a valid 64x64 logo PNG: $path")
+                return 1
+            }
+            if args.len() == 2 { source.push_str("    }\n") }
+        }
+        if args.len() == 2 {
+            source.push_str("    \"\"\n}\n")
+            try { std.sys.Fs.write(args[1], std.bytes.Bytes.into_vec(move source))? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("artwork: cannot write ${args[1]}")
+                    return 1
+                }
+            }
+        }
+        0
+    }
+}

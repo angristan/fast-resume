@@ -1,0 +1,142 @@
+namespace fr
+
+// Reference predicate from the former per-header search.
+priv fn date_matches(raw: str, stamp: i64, now: i64) -> bool needs { std.sys.Clock } {
+    let neg = raw.starts_with("!")
+    let date = if neg { tail(raw, 1) } else { raw.clone() }
+    if date == "today" || date == "yesterday" {
+        let delta = if date == "today" { 0i64 } else { 1i64 }
+        return (day(stamp) == day(now) - delta) != neg
+    }
+    let older = date.starts_with(">")
+    let spec = if date == "week" { "7d" } else if date == "month" { "30d" }
+        else if older || date.starts_with("<") { tail(date, 1) } else { date.clone() }
+    let units: Vec<str> = ["m", "h", "d", "w", "mo", "y"]
+    let seconds: Vec<u64> = [60, 3600, 86400, 604800, 2592000, 31536000]
+    for i in 0..units.len() {
+        let .Some(digits) = (try std.text.strip_suffix(spec, units[i])).ok() else { continue }
+        let .Some(n) = (try std.num.parse_u64(digits)).ok() else { return true }
+        // The entire signed timestamp range fits in one unsigned duration.
+        let cutoff = std.u64.saturating_mul(n, seconds[i] * 1000000000)
+        let beyond = now > stamp && now.to_u64().wrapping_sub(stamp.to_u64()) > cutoff
+        return (older == beyond) != neg
+    }
+    true
+}
+
+priv layer MidnightShift: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_duration: std.time.Duration) {}
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        // Step back across local midnight, then skip the next midnight.
+        if t.ns < 1800000000000 { return 0 }
+        if t.ns < 86400000000000 { return -3600 }
+        7200
+    }
+}
+
+test "civil filters preserve disjoint dates and nanosecond boundaries" {
+    provide { MidnightShift } {
+        let stamps = [std.i64.MIN, -604800000000001, -604800000000000, -1, 0, 1799999999999, 1800000000000,
+                      3599999999999, 3600000000000,
+                      86399999999999, 86400000000000, 86400000000000, std.i64.MAX]
+        let batch = tallyho.Batch {}
+        for i in 0..stamps.len() {
+            batch.documents.push(tallyho.Document { id: "s$i", numbers: [tallyho.Number { name: "stamp", value: stamps[i] }] })
+        }
+        let index = tallyho.in_memory(batch)?
+        defer tallyho.close(move index)
+        let stop = std.sync.WaitFlag.new()
+        for now in [std.i64.MIN, 0, 1800000000000, 86400000000000, std.i64.MAX] {
+            for raw in ["today", "!today", "yesterday", "!yesterday", "week", "!week", "<7d", ">1w", "!month", ">1h", "!>1h",
+                        "<0m", "!<0m", "<18446744073709551615y", "bogus", "!bogus"] {
+                let ids: Vec<str> = []
+                for i in 0..stamps.len() {
+                    if date_matches(raw, stamps[i], now) { ids.push("s$i") }
+                }
+                let expected = tallyho.Query { tie_break: "stamp", allowed_ids: .Some(move ids) }
+                let q = tallyho.Query { tie_break: "stamp" }
+                apply_date(index, mut q, raw, now, stop)?
+                assert std.json.encode(tallyho.search(index, q)?) == std.json.encode(tallyho.search(index, expected)?)
+            }
+        }
+        stop.notify_all()
+        let q = tallyho.Query {}
+        assert (try apply_date(index, mut q, "today", 0, stop)) is .Err(.Limit)
+    }
+}
+
+test "native directory and agent filters retain CLI and picker precedence" {
+    provide { std.sys.Clock.Live } {
+        let now = 1784111000000000000i64
+        let sessions = demo_sessions(now)?
+        defer close_sessions(move sessions)
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--demo"]) else { assert false; return }
+        assert rank(sessions, opts, "dir:API,Web,!web agent:codex,claude", now, 0, 5)?.total == 2
+        assert rank(sessions, opts, "dir:repo,!api agent:codex,claude,!claude", now, 0, 1)?.total == 1
+        assert rank(sessions, opts, "-dir:db,web -agent:opencode date:>1d", now, 0, 0)?.total == 1
+        assert rank(sessions, opts, "agent:claude agent:codex dir:db dir:web", now, 0, 1)?.total == 1
+        assert rank(sessions, opts, "agent:claude dir:web", now, 0, 1, true, .Some("opencode"))?.total == 1
+        assert rank(sessions, opts, "dir:web", now, 0, 1, true, .Some("opencode"))?.total == 0
+        assert rank(sessions, opts, "dir:api token", now, 0, 1)?.total == 1
+        opts.directory = .Some("API")
+        assert rank(sessions, opts, "dir:infra", now, 0, 1)?.total == 2
+        assert rank(sessions, opts, "dir:infra", now, 0, 1, true)?.total == 1
+        opts.agent = .Some("claude")
+        assert rank(sessions, opts, "agent:codex dir:web", now, 0, 1)?.hits[0].id == "release"
+        let q = tallyho.Query { tag_filters: [tallyho.TagFilter { name: "dir_lower", include: ["api"], substring: true }],
+                                ranges: [tallyho.Range { name: "stamp", low: now, high: now }] }
+        let aux = code_query("abc123", false, q)
+        assert std.json.encode(aux.tag_filters) == std.json.encode(q.tag_filters)
+        assert std.json.encode(aux.ranges) == std.json.encode(q.ranges)
+    }
+}
+
+test "a restricted snapshot intersects multi-agent choices before ranking" {
+    provide { std.sys.Clock.Live } {
+        let now = 1784111000000000000i64
+        let visible = Set.new<str>()
+        let _ = visible.insert("codex")
+        let _ = visible.insert("claude")
+        let sessions = Sessions { index: tallyho.in_memory(demo(now))?, visible, restricted: true, location: "", disk: 0 }
+        defer close_sessions(move sessions)
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--demo"]) else { assert false; return }
+        let page = rank(sessions, opts, "dir:repo", now, 1, 2)?
+        assert page.total == 4 && page.hits[0].id == "example" && page.hits.len() == 2
+        assert rank(sessions, opts, "agent:opencode", now, 0, 3)?.total == 0
+        assert rank(sessions, opts, "agent:opencode,claude,codex -dir:web date:>1d", now, 0, 3)?.total == 1
+    }
+}
+
+test "long directory lists preserve OR, exclusions and duplicate choices" {
+    provide { std.sys.Clock.Live } {
+        let now = 1784111000000000000i64
+        let sessions = demo_sessions(now)?
+        defer close_sessions(move sessions)
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--demo"]) else { assert false; return }
+        let choices = std.text.repeat("api,", 1025)
+        assert rank(sessions, opts, "dir:${choices}api", now, 0, 3)?.total == 2
+        let generated = "dir:api,"
+        for i in 0..1025 { generated.push("repo$i,") }
+        generated.push("web,!api")
+        let page = rank(sessions, opts, generated, now, 0, 3)?
+        let expected = rank(sessions, opts, "dir:web", now, 0, 3)?
+        assert page.total == expected.total && page.total == 2
+        for i in 0..page.total { assert page.hits[i].id == expected.hits[i].id }
+    }
+}
+
+test "a missing projected filter key makes a session cache invalid" {
+    for name in ["stamp", "agent", "dir_lower"] {
+        let batch = demo(0)
+        if name == "stamp" { batch.documents[0].numbers.clear() }
+        else {
+            let tags = std.mem.take(mut batch.documents[0].tags)
+            for tag in move tags { if tag.name != name { batch.documents[0].tags.push(move tag) } }
+        }
+        let index = tallyho.in_memory(batch)?
+        defer tallyho.close(move index)
+        assert (try repairing_session_columns(index, tallyho.Batch {})) is .Err(.Corrupt)
+    }
+}

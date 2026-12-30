@@ -1,0 +1,80 @@
+namespace fr
+
+priv fn reader_fixture(path: str, dir: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_writer(path, dir)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "Crush retains damaged owners but rejects orphan messages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-crush")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.path(temp)
+        let path = "$dir/crush.db"
+        reader_fixture(path, dir, "CREATE TABLE sessions(id TEXT,parent_session_id TEXT,title TEXT,message_count INTEGER,updated_at INTEGER,created_at INTEGER);
+            CREATE TABLE messages(session_id TEXT,role TEXT,parts TEXT,created_at INTEGER);
+            INSERT INTO sessions VALUES('a',NULL,'Broken',1,1,1),('b',NULL,'Healthy',1,0,123);
+            INSERT INTO messages VALUES('a','user','{',1),('b','user','[{\"type\":\"text\",\"data\":{\"text\":\"orchard\"}}]',1)")?
+        let changes: Vec<Change> = []
+        let pending = Map.new<str, str>()
+        database_change(mut changes, "crush", path, "/repo", mut pending)?
+        assert pending.contains(path) && changes.len() == 1 && changes[0].marker == ""
+        assert changes[0].docs.len() == 1 && changes[0].docs[0].id == "b"
+        assert changes[0].docs[0].stamp == 123000000000 && changes[0].docs[0].body.contains("orchard")
+        reader_fixture(path, dir, "UPDATE messages SET session_id='absent' WHERE session_id='a'")?
+        assert (try database_change(mut changes, "crush", path, "/repo", mut pending)) is .Err(.Constraint)
+        assert changes.len() == 1
+    }
+}
+
+test "Hermes isolates damaged sessions and reads only wrapped user steering sidecars" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-hermes")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.path(temp)
+        let path = "$dir/state.db"
+        let marker = "[OUT-OF-BAND USER MESSAGE]\n[IMPORTANT: human edit] orchard\n[/OUT-OF-BAND USER MESSAGE]"
+        reader_fixture(path, dir, "CREATE TABLE sessions(id TEXT,source TEXT,started_at REAL);
+            CREATE TABLE messages(id INTEGER,session_id TEXT,role TEXT,content TEXT,display_kind TEXT,api_content TEXT);
+            INSERT INTO sessions VALUES('a','cli',NULL),('b','cli',1),('c','cli',1);
+            INSERT INTO messages VALUES(1,'a','user','missing start',NULL,NULL),
+                (2,'b','user','good prefix',NULL,NULL),(3,'b',NULL,'broken',NULL,NULL),
+                (4,'c','user','prompt','steer','$marker'),(5,'c','assistant','answer',NULL,'private'),
+                (6,'c','user','followup','steer','private')")?
+        let changes: Vec<Change> = []
+        let pending = Map.new<str, str>()
+        database_change(mut changes, "hermes", path, "", mut pending)?
+        assert pending.contains(path) && changes.len() == 1 && changes[0].marker == ""
+        assert changes[0].docs.len() == 1 && changes[0].docs[0].id == "c"
+        let body = changes[0].docs[0].body.clone()
+        assert body.contains("orchard") && body.contains("followup") && !body.contains("private")
+        reader_fixture(path, dir, "UPDATE sessions SET started_at=NULL")?
+        assert (try database_change(mut changes, "hermes", path, "", mut pending)) is .Err(.Mismatch)
+        reader_fixture(path, dir, "UPDATE messages SET session_id=NULL WHERE id=1")?
+        assert (try database_change(mut changes, "hermes", path, "", mut pending)).is_err()
+        assert changes.len() == 1
+    }
+}
+
+test "Cursor skips a broken neighbor only during a mixed incremental scan" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-cursor")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.path(temp)
+        let root = "$dir/chats"
+        std.sys.Fs.make_dir_all("$root/ws/bad")?
+        std.sys.Fs.write_atomic("$root/ws/bad/store.db", "broken")?
+        let changes: Vec<Change> = []
+        let pending = Map.new<str, str>()
+        let incomplete = false
+        assert (try cursor_chats(mut changes, root, mut pending, mut incomplete, false)).is_err()
+        std.sys.Fs.make_dir_all("$root/ws/good")?
+        reader_fixture("$root/ws/good/store.db", dir, "CREATE TABLE blobs(value TEXT);
+            INSERT INTO blobs VALUES('{\"role\":\"user\",\"text\":\"orchard\"}')")?
+        incomplete = false
+        cursor_chats(mut changes, root, mut pending, mut incomplete, false)?
+        assert incomplete && changes.len() == 1 && changes[0].docs[0].id == "good"
+        assert (try cursor_chats(mut changes, root, mut pending, mut incomplete, true)).is_err()
+    }
+}

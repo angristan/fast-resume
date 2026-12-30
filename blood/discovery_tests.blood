@@ -1,0 +1,48 @@
+namespace fr
+
+test "store overrides expand only a leading home component" {
+    assert expand_home("~", "/home/test") == "/home/test"
+    assert expand_home("~/my store", "/home/test") == "/home/test/my store"
+    assert expand_home("~other/store", "/home/test") == "~other/store"
+    assert expand_home("a/~/b", "/home/test") == "a/~/b"
+}
+
+test "VS Code user directory follows the target platform" {
+    assert vscode_user_dir("/Users/test", true) == "/Users/test/Library/Application Support/Code/User"
+    assert vscode_user_dir("/home/test", false) == "/home/test/.config/Code/User"
+}
+
+test "a cached v2 marker cannot skip OpenCode database validation" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-upgrade")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.r#test.TempDir.join(temp, "opencode.db")?
+        std.sys.Fs.write(path, [1, 2, 3])?
+        let pending = Map.new<str, str>()
+        pending.insert_str_view(path, "opencode-v2:${signature(path)?}/-")
+        let changes: Vec<Change> = []
+        let incomplete = false
+        assert (try scan_opencode(mut changes, path, false, mut pending, mut incomplete, false)).is_err()
+        assert changes.is_empty()
+    }
+}
+
+test "cached directories must exist, be private and not be symlinks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-private")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "cache")?
+        let link = std.r#test.TempDir.join(temp, "link")?
+        assert (try check_private_dir(dir, true)) is .Err(.NotFound)
+        assert (try check_private_dir(dir, false)) is .Err(.Io)
+        std.sys.Fs.symlink(dir, link)?
+        assert (try check_private_dir(link, true)) is .Err(.Io)
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        check_private_dir(dir, true)?
+        assert (try check_private_dir(link, true)) is .Err(.Io)
+        let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 493)?
+        assert (try check_private_dir(dir, true)) is .Err(.Io)
+    }
+}

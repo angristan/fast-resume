@@ -1,0 +1,837 @@
+namespace fr
+
+struct Entry {
+    path: str
+    marker: str
+    agent: str
+    id: str
+    directory: str
+    title: str
+    stamp: i64
+    turns: i64
+    content_bytes: u64
+    yolo: bool = false
+}
+
+// A result page owns just its displayed headers. Keep the reader and the
+// source roots eligible for this generation together until a picker reload.
+linear struct Sessions {
+    index: tallyho.Index
+    visible: Set<str>
+    restricted: bool
+    location: str
+    disk: u64
+    merge: bool = false
+    report: RefreshReport = RefreshReport {}
+    utc: bool = false
+    calendar: Option<time.TimeZone> = .None
+}
+
+priv fn visible_agent(sessions: Sessions, agent: str) -> bool {
+    sessions.visible.contains("") || sessions.visible.contains(agent)
+}
+
+// Rebuild counts the selected stores. Directory and search filters
+// apply only to the subsequent result page.
+fn visible_documents(sessions: Sessions) -> u64 fails { tallyho.Error } {
+    if !sessions.restricted { return tallyho.stats(sessions.index).documents }
+    let terms: Vec<str> = []
+    for agent in agent_names() { if visible_agent(sessions, agent) { terms.push(agent.clone()) } }
+    if terms.is_empty() { return 0 }
+    tallyho.count(sessions.index, tallyho.Query { clauses: [
+        tallyho.Clause { kind: "tag_set", field: "agent", terms: move terms }
+    ] })?
+}
+
+fn close_sessions(move sessions: Sessions) {
+    let Sessions { index, .. } = move sessions
+    tallyho.close(move index)
+}
+
+priv fn session_key(agent: str, id: str) -> str { "$agent:$id" }
+
+priv fn session_error(e: tallyho.Error) -> bsqlite.Error {
+    match e {
+        .Corrupt => .Corrupt,
+        .Invalid => .Mismatch,
+        .Unsupported => .Unsupported,
+        .Limit => .ResourceLimit,
+        .Missing => .NotFound,
+        .Uncertain => .Transaction,
+        .Io => .Io,
+    }
+}
+
+priv fn session_document(move path: str, move marker: str, move doc: Document) -> tallyho.Document {
+    let Document { agent, id, directory, title, body, messages, stamp, turns, yolo, .. } = move doc
+    let lower = std.text.lower(directory)
+    let bytes = body.len().to_i64()
+    tallyho.Document {
+        id: session_key(agent, id),
+        // Optional preview metadata. Keep it out of search and hot headers.
+        stored: if messages.is_empty() { "" } else { std.json.encode(messages) },
+        text: [
+            tallyho.Field { name: "title", value: title.clone() },
+            tallyho.Field { name: "content", value: body },
+        ],
+        tags: [
+            tallyho.Field { name: "agent", value: agent },
+            tallyho.Field { name: "directory", value: directory },
+            tallyho.Field { name: "dir_lower", value: lower },
+            tallyho.Field { name: "path", value: path },
+            tallyho.Field { name: "marker", value: marker },
+            tallyho.Field { name: "caption", value: title },
+        ],
+        numbers: [
+            tallyho.Number { name: "stamp", value: stamp },
+            tallyho.Number { name: "turns", value: turns },
+            tallyho.Number { name: "bytes", value: bytes },
+            tallyho.Number { name: "yolo", value: if yolo { 1 } else { 0 } },
+        ],
+    }
+}
+
+priv fn session_tag(tags: Vec<tallyho.Field>, name: str) -> view str from { tags } fails { bsqlite.Error } {
+    for tag in tags { if tag.name == name { return tag.value } }
+    fail .Corrupt
+}
+
+priv fn session_number(numbers: Vec<tallyho.Number>, name: str) -> i64 fails { bsqlite.Error } {
+    for number in numbers { if number.name == name { return number.value } }
+    fail .Corrupt
+}
+
+priv fn take_tag(mut tags: Vec<tallyho.Field>, name: str) -> str fails { bsqlite.Error } {
+    for tag in mut tags { if tag.name == name { return std.mem.take(mut tag.value) } }
+    fail .Corrupt
+}
+
+priv fn valid_agent_key(key: str, agent: str, names: Vec<str>) -> bool {
+    names.contains(agent) && key.starts_with(agent) && key.len() > agent.len() + 1 && key.byte(agent.len()) == ':'
+}
+
+priv fn session_entry(move h: tallyho.Header, names: Vec<str>) -> Entry fails { bsqlite.Error } {
+    let agent = take_tag(mut h.tags, "agent")?
+    if !valid_agent_key(h.id, agent, names) { fail .Corrupt }
+    let id = tail(h.id, agent.len() + 1)
+    let bytes = session_number(h.numbers, "bytes")?
+    let yolo = session_number(h.numbers, "yolo")?
+    let turns = session_number(h.numbers, "turns")?
+    if bytes < 0 || turns < 0 || (yolo != 0 && yolo != 1) { fail .Corrupt }
+    let marker = take_tag(mut h.tags, "marker")?
+    // Cached reads and the first picker frame can precede migration.
+    let automatic = yolo == 1 && (agent != "codex" || marker.starts_with(CODEX_VERSION))
+    Entry {
+        path: take_tag(mut h.tags, "path")?, marker: move marker,
+        agent: move agent, id: move id,
+        directory: take_tag(mut h.tags, "directory")?,
+        title: take_tag(mut h.tags, "caption")?, stamp: session_number(h.numbers, "stamp")?,
+        turns, yolo: automatic, content_bytes: bytes.to_u64(),
+    }
+}
+
+// Read marker columns once. Keep the original IDs on the pinned reader
+// until there are changes to reconcile. The parallel case shares only
+// immutable inputs; results arrive in segment order.
+priv fn source_markers(index: tallyho.Index, sources: Sources, fixture: bool, rebuild: bool)
+    -> Map<str, StoreMarkers> needs { std.tasks.Tasks } fails { bsqlite.Error } {
+    let stats = tallyho.stats(index)
+    let n = stats.segments
+    let single = sources.roots.len() == 1 && sources.roots[0].name == "codex"
+    let workers = if single && !rebuild && stats.documents >= 8192 && n >= 2 {
+        std.num.min(n, std.num.min(6u64, std.tasks.Tasks.width()))
+    } else { 1u64 }
+    if workers < 2 {
+        return marker_run(index, sources, fixture, rebuild, 0, n, stats.documents)?
+    }
+    let parts = std.tasks.run_workers(workers) { i =>
+        try marker_run(index, sources, fixture, rebuild, n * i / workers, n * (i + 1) / workers,
+                       (stats.documents + workers - 1) / workers)
+    }
+    let group = StoreMarkers {}
+    for part in move parts {
+        let .Ok(groups) = move part else { fail .Corrupt }
+        let .Some(store) = groups.remove("codex") else { fail .Corrupt }
+        for batch in move store.batches { group.batches.push(move batch) }
+    }
+    let result = Map.new<str, StoreMarkers>()
+    result.insert("codex", move group)
+    move result
+}
+
+priv const CODEX_VERSION: str = "codex-v2:"
+priv const VIBE_VERSION: str = "vibe-v4:"
+
+// Version only successful projections. Keep the path on a mismatch so
+// partial scans still see an indexed file and can retain its previous rows.
+// OpenCode versions its own database marker. An empty marker forces retry.
+priv fn parser_prefix(agent: str, path: str, root: str) -> str {
+    if agent == "codex" { return CODEX_VERSION }
+    if agent == "claude" { return "claude-v3:" }
+    if agent == "pi" { return "pi-v2:" }
+    if agent == "antigravity" { return "antigravity-v2:" }
+    if agent == "fx" { return "fx-v2:" }
+    if agent == "kimi" { return "kimi-v3:" }
+    if agent == "vibe" { return if path.ends_with("/CURRENT") { VIBE_VERSION } else { "vibe-v3:" } }
+    if agent == "hermes" { return "hermes-v3:" }
+    if agent == "crush" { return "crush-v2:" }
+    if agent == "copilot-cli" && parent_of(path) == root { return "copilot-flat-v2:" }
+    ""
+}
+
+priv fn marker_run(index: tallyho.Index, sources: Sources, fixture: bool, rebuild: bool,
+                   first: u64, end: u64, capacity: u64) -> Map<str, StoreMarkers> fails { bsqlite.Error } {
+    let markers = Map.new<str, StoreMarkers>()
+    for root in sources.roots {
+        let group = StoreMarkers {}
+        if !rebuild && root.name == "codex" {
+            group.batches.push(mark_batch(if sources.roots.len() == 1 { capacity } else { 0 }))
+        } else if sources.roots.len() == 1 && (root.name == "codex" || root.name == "claude") {
+            group.paths.reserve(capacity)
+        }
+        markers.insert_str_view(root.name, move group)
+    }
+    let names = agent_names()
+    let _ = tallyho.visit_required_tags_range(index, ["agent", "path", "marker"], first, end) { key, tags =>
+        let agent = tags[0]
+        if !valid_agent_key(key, agent, names) { fail tallyho.Error.Corrupt }
+        let group = if fixture { markers.index_of_str_opt("") } else { markers.index_of_str_opt(agent) }
+        let .Some(slot) = group else { fail tallyho.Error.Corrupt }
+        let path = tags[1]
+        let marker = tags[2]
+        let groups = markers.values_view_mut()
+        let version = parser_prefix(agent, path, sources.roots[slot].value)
+        let current = !rebuild && marker.starts_with(version) && marker.len() > version.len()
+        if agent == "opencode" && path.ends_with(".json") {
+            // Preserve inventories on rebuild and when a project moves.
+            mark_legacy(mut groups[slot], path, tail(key, agent.len() + 1), marker)
+        } else if agent == "vibe" && path.ends_with("/CURRENT") {
+            // Keep the full marker for journal recovery. Even an old,
+            // unversioned record can have the same file signatures.
+            groups[slot].paths.insert_str_view(path, marker.clone())
+        } else if !groups[slot].batches.is_empty() {
+            add_mark(mut groups[slot].batches[0], path, if current { marker[version.len()..marker.len()] } else { "" })
+        } else if !current {
+            groups[slot].paths.insert_str_view(path, "")
+        } else if shared_database(agent, path) {
+            if marker[version.len()..marker.len()] != DATABASE_ROW || !sources.databases.contains(path) {
+                groups[slot].paths.insert_str_view(path, "")
+            } else if !groups[slot].paths.contains(path) {
+                groups[slot].paths.insert_str_view(path, sources.databases.lookup(path) ?? "")
+            }
+        } else {
+            let _ = groups[slot].paths.ensure_str(path, marker[version.len()..marker.len()].clone())
+        }
+        true
+    } catch { _ => fail .Corrupt }
+    move markers
+}
+
+// Read the single stored record requested by the preview. Never substitute
+// a newer generation for a missing or damaged record in this snapshot.
+priv fn session_preview(sessions: Sessions, entry: Entry, mut messages: Vec<u64>) -> str {
+    messages.clear()
+    let doc = tallyho.get(sessions.index, session_key(entry.agent, entry.id)) catch {
+        e => return "Preview unavailable: ${query_error(e)}."
+    }
+    for field in move doc.text {
+        if field.name != "content" || field.value.len() != entry.content_bytes { continue }
+        if !doc.stored.is_empty() {
+            messages = std.json.decode<Vec<u64>>(doc.stored) catch {
+                std.json.Bad { .. } => return "Preview unavailable: inconsistent message offsets."
+            }
+        }
+        return move field.value
+    }
+    "Preview unavailable: inconsistent session metadata."
+}
+
+@derive(std.Json)
+priv struct Sources {
+    schema: u64
+    roots: Vec<tallyho.Field> = []
+    @std.Json(omit_empty: true) databases: Map<str, str> = Map.new()
+}
+
+priv fn read_sources(index: tallyho.Index) -> Sources fails { bsqlite.Error } {
+    if tallyho.stats(index).generation == 0 { return Sources { schema: 6 } }
+    let sources = std.json.decode<Sources>(tallyho.payload(index)) catch { e => fail .Corrupt }
+    if sources.schema != 6 { fail .Unsupported }
+    let names = Set.new<str>()
+    for root in sources.roots {
+        if !names.insert_str_view(root.name) || root.value.is_empty() { fail .Corrupt }
+        if root.name.is_empty() {
+            if sources.roots.len() != 1 { fail .Corrupt }
+        } else if !agent_names().contains(root.name) || !root.value.starts_with("/") { fail .Corrupt }
+    }
+    sources
+}
+
+priv fn store_path(sources: Sources, agent: str) -> str {
+    for field in sources.roots { if field.name == agent { return field.value.clone() } }
+    ""
+}
+
+priv fn set_store_path(mut sources: Sources, agent: str, path: str) {
+    for field in mut sources.roots {
+        if field.name == agent {
+            if field.value != path && (agent == "hermes" || agent == "opencode") {
+                let _ = sources.databases.remove(field.value)
+            }
+            field.value = path.clone()
+            return
+        }
+    }
+    sources.roots.push(tallyho.Field { name: agent.clone(), value: path.clone() })
+}
+
+priv fn store_available(agent: str, root: str, data: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if agent == "opencode" {
+        return signature(root)? != "-" || exists("$data/opencode/storage/session")?
+    }
+    exists(root)?
+}
+
+priv fn desired_sources(opts: Options, background: bool, notify: RefreshEvent -> ()) -> Sources
+    needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let roots = Sources { schema: 6 }
+    if opts.fixtures is .Some(root) {
+        set_store_path(mut roots, "", root)
+        return roots
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail .Usage }
+    if !home.starts_with("/") { fail .Usage }
+    let data = xdg("XDG_DATA_HOME", "$home/.local/share")
+    let invalid_settings = false
+    for agent in agent_names() {
+        if opts.agent is .Some(chosen) && agent != chosen { continue }
+        let root = store_root(agent, home, data)
+        if !root.starts_with("/") {
+            if background { continue }
+            // Malformed Pi settings leave the store unidentified. Never
+            // guess its path or make its previous cache visible.
+            if agent == "pi" && opts.agent.is_none() && !opts.rebuild {
+                invalid_settings = true
+                notify(.Skipped { agent: agent.clone(), issue: .Settings })
+                continue
+            }
+            notify(.Scanning { agent: agent.clone(), changed: 0 })
+            fail .Usage
+        }
+        if !opts.no_refresh {
+            // Confirmed absences stay hidden. On probe errors let the
+            // scanner validate the path under the normal isolation rules.
+            if (try store_available(agent, root, data)) is .Ok(false) { continue }
+        }
+        set_store_path(mut roots, agent, root)
+    }
+    if invalid_settings && roots.roots.is_empty() { fail .Usage }
+    roots
+}
+
+// Keep only the changed stores' reconciliation state until discovery ends.
+// Written keys are agent-qualified, even for the combined fixture root.
+priv struct StoreChanges {
+    same: bool
+    changed: Set<str>
+    pending: Map<str, str>
+    written: Map<str, u64>
+}
+
+// Each scan owns its marker map and result. Reconciliation and publication
+// stay on the lock holder in the original agent order.
+priv struct StoreScan {
+    agent: str
+    root: str
+    same: bool
+    replacing: bool
+    had_rows: bool
+    pending: Map<str, str>
+    batches: Vec<MarkBatch>
+    legacy: Map<str, str>
+    changes: Vec<Change> = []
+    incomplete: bool = false
+    error: Option<bsqlite.Error> = .None
+    elapsed: u64 = 0
+}
+
+priv fn prepare_scan(move markers: StoreMarkers, agent: str, root: str, previous: str) -> StoreScan {
+    let same = previous == root
+    let had_rows = !markers.paths.is_empty()
+    for part in markers.batches { if !part.rows.is_empty() { had_rows = true; break } }
+    if !same && agent == "crush" {
+        // Registry paths can change while their project databases stay
+        // put. Remember which files own rows, but reread every database.
+        let values = markers.paths.values_view_mut()
+        for i in 0..values.len() { values[i] = "" }
+    } else if !same { markers = StoreMarkers {} }
+    StoreScan {
+        agent: agent.clone(), root: root.clone(), same, replacing: !same && !previous.is_empty(), had_rows,
+        pending: move markers.paths, batches: move markers.batches, legacy: move markers.legacy,
+    }
+}
+
+priv fn scan_store(mut job: StoreScan, rebuild: bool, trace: bool) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let started = if trace { std.perf.now_ns() } else { 0u64 }
+    let batches = std.mem.take(mut job.batches)
+    let result = try collect_changes(job.root, job.agent, mut job.pending, move batches, job.legacy,
+                                     job.replacing, rebuild, mut job.incomplete)
+    match move result {
+        .Ok(changes) => { job.changes = move changes },
+        .Err(e) => { job.error = .Some(e) },
+    }
+    if trace { job.elapsed = std.perf.now_ns() - started }
+}
+
+priv fn scan_stores(mut jobs: Vec<StoreScan>, rebuild: bool, trace: bool)
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    if jobs.len() <= 1 {
+        for job in mut jobs { scan_store(mut job, rebuild, trace) }
+        return
+    }
+    let count = jobs.len()
+    let slice = jobs.slice_mut(0, count)
+    std.tasks.par_for_chunks_mut<StoreScan>(mut slice, 1) { _, mut chunk =>
+        scan_store(mut chunk[0], rebuild, trace)
+    }
+}
+
+// One database fingerprint in the manifest covers all its rows. Each
+// document retains a stable, versioned marker so matching_documents can
+// compare title, transcript, preview offsets and every other stored field.
+// Without a complete fingerprint (including older checkpoints), retry.
+priv const DATABASE_ROW: str = "database-row-v1"
+
+priv fn shared_database(agent: str, path: str) -> bool {
+    agent == "hermes" || agent == "crush" || ((agent == "opencode" || agent == "") && path.ends_with("/opencode.db"))
+}
+
+priv fn database_checkpoint(mut sources: Sources, path: str, marker: str, empty: bool) -> bool {
+    if empty || marker.is_empty() { return sources.databases.remove(path).is_some() }
+    if sources.databases.get_view(path) is .Some(old) && old == marker { return false }
+    sources.databases.insert_str_view(path, marker.clone())
+    true
+}
+
+// Only infer removals after a complete source scan. Tell the picker if
+// these writes can safely be published in independent file batches.
+priv fn stage_store(mut batch: tallyho.Batch, mut checks: Map<str, StoreChanges>, index: tallyho.Index,
+                    move scan: StoreScan, rebuild: bool, mut sources: Sources, mut dirty: bool) -> bool fails { bsqlite.Error } {
+    let StoreScan { agent, root, same, had_rows, replacing, pending, changes, incomplete, .. } = move scan
+    if changes.is_empty() && same { return !incomplete }
+    let independent = !incomplete && !replacing && (agent == "codex" || agent == "claude")
+    let changed = Set.new<str>()
+    let written = Map.new<str, u64>()
+    let count = 0u64
+    for change in changes { count += change.docs.len() }
+    batch.documents.reserve(count)
+    written.reserve(count)
+    for change in move changes {
+        let Change { path, marker, docs } = move change
+        let database = shared_database(agent, path)
+        if database {
+            if database_checkpoint(mut sources, path, marker, docs.is_empty()) { dirty = true }
+            marker = DATABASE_ROW
+            independent = false
+        }
+        if !marker.is_empty() && !docs.is_empty() {
+            // In a combined fixture store the enclosing agent is empty.
+            let version = parser_prefix(docs[0].agent, path, root)
+            if !version.is_empty() { marker = "$version$marker" }
+        }
+        let retain = pending.contains(path)
+        if had_rows && same && !retain { let _ = changed.insert_str_view(path) }
+        if docs.len() != 1 { independent = false }
+        let retry: Vec<tallyho.Document> = []
+        let remaining = docs.len()
+        for doc in move docs {
+            if doc.id.is_empty() || (!agent.is_empty() && doc.agent != agent) { fail .Mismatch }
+            remaining -= 1
+            let source = if remaining == 0 { std.mem.take(mut path) } else { path.clone() }
+            let fingerprint = if remaining == 0 { std.mem.take(mut marker) } else { marker.clone() }
+            let item = session_document(move source, move fingerprint, move doc)
+            let before = written.len()
+            let _ = written.ensure_str(item.id, batch.documents.len())
+            if written.len() == before { fail .Constraint }
+            if database && had_rows && same && !rebuild {
+                retry.push(move item)
+            } else {
+                batch.documents.push(move item)
+            }
+        }
+        // Compare against the pinned reader before adding any postings.
+        // Keep unchanged keys in written so a complete scan never deletes them.
+        if !retry.is_empty() {
+            let unchanged = tallyho.matching_documents(index, retry) catch { e => fail session_error(e) }
+            let at: u64 = 0
+            for item in move retry {
+                if !unchanged[at] {
+                    if agent == "crush" && incomplete {
+                        // A partial database still owns its missing IDs.
+                        // Only a complete registry scan can establish a move.
+                        match (try tallyho.original_header(index, item.id)) {
+                            .Ok(old) => {
+                                if session_tag(old.tags, "path")? != session_tag(item.tags, "path")? { fail .Constraint }
+                            },
+                            .Err(.Missing) => (),
+                            .Err(e) => fail session_error(e),
+                        }
+                    }
+                    batch.documents.push(move item)
+                }
+                at += 1
+            }
+        }
+    }
+    if had_rows {
+        checks.insert_str_view(agent, StoreChanges {
+            same, changed: move changed, pending: move pending, written: move written,
+        })
+    }
+    independent
+}
+
+// Reconcile all stores in one pass over the pinned snapshot. Only independent
+// file changes have reliable batch positions: a database retry can skip rows.
+priv fn reconcile_changes(mut batch: tallyho.Batch, index: tallyho.Index, move checks: Map<str, StoreChanges>,
+                          progressive: bool) -> bool fails { bsqlite.Error } {
+    if checks.is_empty() { return progressive }
+    let independent = progressive
+    let fixture = checks.contains("")
+    let conflict = false
+    let _ = tallyho.visit_required_tags(index, ["agent", "path"]) { key, tags =>
+        let slot = if fixture { checks.index_of_str_opt("") } else {
+            checks.index_of_str_opt(tags[0])
+        }
+        let .Some(at) = slot else { return true }
+        let store = checks.values_view()[at]
+        let path = tags[1]
+        let position = store.written.lookup(key)
+        if independent && position is .Some(i) && (session_tag(batch.documents[i].tags, "path") catch { _ => fail tallyho.Error.Corrupt }) != path {
+            independent = false
+        }
+        if store.same && !store.changed.contains(path) {
+            if position.is_some() && !store.pending.contains(path) { conflict = true; return false }
+        } else if position.is_none() {
+            batch.deletes.push(key.clone())
+        }
+        true
+    } catch { _ => fail .Corrupt }
+    if conflict { fail .Constraint }
+    independent
+}
+
+// Complete discovery and identity checks before the first publication.
+// Each document includes its own path and marker. If the picker exits
+// between commits, the next scan picks up every as-yet-unwritten file.
+priv fn publish_refresh(root: str, move batch: tallyho.Batch, checkpoint: str, progressive: bool, rebuild: bool,
+                        notify: RefreshEvent -> ())
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = batch.documents.len()
+    notify(.Publishing { written: 0, changed, deleted: batch.deletes.len() })
+    if rebuild {
+        let _ = tallyho.commit_rebuild(root, batch, checkpoint) catch { e => fail session_error(e) }
+        return
+    }
+    let partial = false
+    if progressive && batch.deletes.is_empty() && batch.documents.len() > 1 {
+        let bytes: u64 = 0
+        for doc in batch.documents {
+            bytes += doc.text[1].value.len()
+            if bytes >= 8388608 || batch.documents.len() >= 8192 { partial = true; break }
+        }
+    }
+    if !partial {
+        let _ = tallyho.commit_with_payload(root, batch, checkpoint) catch { e => fail session_error(e) }
+        return
+    }
+    // Surface recent conversations first. These fields are fixed by
+    // session_document. Sort each committed group by ID for point reads.
+    batch.documents.sort_by { a, b => b.numbers[0].value.cmp(a.numbers[0].value) }
+    let chunk = tallyho.Batch {}
+    let bytes: u64 = 0
+    let first = true
+    let written = 0u64
+    let reported = 0u64
+    for doc in move batch.documents {
+        bytes += doc.text[1].value.len()
+        chunk.documents.push(move doc)
+        if chunk.documents.len() < (if first { 1024u64 } else { 8192u64 }) &&
+           bytes < (if first { 1048576u64 } else { 8388608u64 }) { continue }
+        chunk.documents.sort_by { a, b => a.id.cmp(b.id) }
+        let _ = tallyho.commit_with_payload(root, chunk, checkpoint) catch { e => fail session_error(e) }
+        written += chunk.documents.len()
+        // Bound pipe traffic even for large transcripts that each fill a chunk.
+        if first || written - reported >= changed / 20 + 1 {
+            notify(.Publishing { written, changed, deleted: 0 })
+            reported = written
+        }
+        chunk.documents.clear()
+        first = false
+        bytes = 0
+    }
+    if !chunk.documents.is_empty() {
+        chunk.documents.sort_by { a, b => a.id.cmp(b.id) }
+        let _ = tallyho.commit_with_payload(root, chunk, checkpoint) catch { e => fail session_error(e) }
+    }
+}
+
+priv fn session_root(opts: Options, cached: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let root = if opts.fixtures is .Some(path) { "$path/fr-tallyho-v2" } else {
+        let .Some(home) = std.sys.Env.var_non_empty("HOME") else { fail .Usage }
+        if !home.starts_with("/") { fail .Usage }
+        let dir = private_dir(xdg("XDG_CACHE_HOME", "$home/.cache"), cached)?
+        "$dir/tallyho-v2"
+    }
+    if !cached { let _ = (try std.sys.Fs.create_dir_mode(root, 448)).ok() }
+    check_private_dir(root, cached)?
+    root
+}
+
+priv fn refresh_lock(root: str, opts: Options) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let fd = std.sys.Fs.open("$root/REFRESH", std.sys.OpenHow.ReadWriteCreateNoFollow) catch { e => fail .Io }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => fail .Io }
+    if !(stat.kind is .File) { fail .Io }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        e => {
+            if !(e.kind is .WouldBlock) { fail .Io }
+            if opts.picker_report { send_refresh(opts, .Waiting) }
+            else { std.sys.Stdio.eprintln("fr-blood: waiting for another refresh; use --no-refresh to read the last committed index") }
+            std.sys.Fs.lock(fd, .Exclusive) catch { _ => fail .Io }
+        }
+    }
+    move fd
+}
+
+// Querying Tasks.width starts the native pool, even when explicitly
+// limited to one worker. Leave all other limits to the scheduler.
+fn explicit_single_worker() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_THREADS") is .Some(width) && width == "1"
+}
+
+// Only the interactive picker can defer a read. On its first frame it
+// can wait with an empty list. Later frames keep the last good snapshot.
+@derive(Copy)
+priv enum SessionRead { Scan, Cached, Initial, Refresh }
+
+priv fn projected_cache(root: str, tags: Vec<str>, mode: SessionRead) -> Option<tallyho.Index>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { tallyho.Error } {
+    if mode is .Initial | .Refresh { return tallyho.try_open_projected_parallel(root, tags)? }
+    .Some(tallyho.open_projected_parallel(root, tags)?)
+}
+
+priv fn open_previous(root: str, mode: SessionRead) -> tallyho.Index
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bsqlite.Error } {
+    // Keep only filters in memory. Stream paths and markers from the
+    // same pinned snapshot, and recover full headers for displayed rows.
+    let tags: Vec<str> = ["agent", "dir_lower"]
+    let opened = try {
+        if explicit_single_worker() {
+            provide { std.tasks.Tasks.Deterministic } { projected_cache(root, tags, mode)? }
+        } else { projected_cache(root, tags, mode)? }
+    } catch {
+        e => {
+            if (mode is .Scan | .Initial) && e is .Missing { return tallyho.empty() }
+            fail session_error(e)
+        }
+    }
+    let .Some(index) = move opened else {
+        if mode is .Initial { return tallyho.empty() }
+        fail .Busy
+    }
+    move index
+}
+
+priv fn session_disk(root: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let list = std.sys.Fs.list(root) catch { e => fail .Io }
+    let size: u64 = 0
+    for item in list {
+        if item.kind is .File && (try std.sys.Fs.lstat("$root/${item.name}")).ok() is .Some(st) { size += st.len }
+    }
+    size
+}
+
+// One atomic batch already packs its chunks to the writer's target.
+// The generation advances once per new segment. With no older segments
+// left, only a sequence of progressive commits can benefit from a merge.
+priv fn merge_due(before: u64, current: tallyho.Stats, progressive: bool) -> bool {
+    current.segments >= 8 && (progressive || current.segments > std.u64.saturating_sub(current.generation, before))
+}
+
+priv fn read_sessions(root: str, move supplied: Option<Sources>, opts: Options, mode: SessionRead, notify: RefreshEvent -> ())
+    -> Sessions needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let cached = !(mode is .Scan)
+    let index = open_previous(root, mode)?
+    errdefer tallyho.close(move index)
+    // On a picker retry, check the lease before probing agent directories
+    // or reading their settings. A busy cache needs neither.
+    let requested = match move supplied {
+        .Some(roots) => move roots,
+        .None => desired_sources(opts, true) { _ => () }?,
+    }
+    let sources = read_sources(index)?
+    let generation = tallyho.stats(index).generation
+    // A committed empty root list is a live checkpoint with no stores.
+    let fixture = !store_path(sources, "").is_empty()
+    if generation != 0 && fixture != opts.fixtures.is_some() { fail .Mismatch }
+    let entries = if cached { Map.new<str, StoreMarkers>() } else {
+        source_markers(index, sources, fixture, opts.rebuild)?
+    }
+    let batch = tallyho.Batch {}
+    let visible = Set.new<str>()
+    let changed = false
+    let checks = Map.new<str, StoreChanges>()
+    let progressive = opts.picker_refresh && !opts.rebuild
+    let trace = !cached && std.sys.Env.var_bytes("FAST_RESUME_TRACE_REFRESH").is_some()
+    let timings: Vec<ScanTiming> = []
+    let jobs: Vec<StoreScan> = []
+    for source in requested.roots {
+        let previous = store_path(sources, source.name)
+        if cached {
+            if previous == source.value { let _ = visible.insert_str_view(source.name) }
+            continue
+        }
+        let old = entries.remove(source.name) ?? StoreMarkers {}
+        jobs.push(prepare_scan(move old, source.name, source.value, previous))
+    }
+    if opts.picker_report && jobs.len() == 1 { notify(.Scanning { agent: jobs[0].agent.clone(), changed: 0 }) }
+    if opts.picker_report && jobs.len() > 1 { notify(.ScanningStores { count: jobs.len() }) }
+    let count = jobs.len()
+    if !cached {
+        if explicit_single_worker() {
+            provide { std.tasks.Tasks.Deterministic } { scan_stores(mut jobs, opts.rebuild, trace) }
+        } else { scan_stores(mut jobs, opts.rebuild, trace) }
+    }
+    let succeeded = false
+    let failure: Option<bsqlite.Error> = .None
+    for job in move jobs {
+        let before = batch.documents.len()
+        let agent = job.agent.clone()
+        if job.error is .Some(e) {
+            // A source failure has not touched the batch. A scoped request,
+            // rebuild or root replacement must still succeed as a whole.
+            if opts.rebuild || opts.agent.is_some() || fixture || job.replacing || count == 1 {
+                let _ = reconcile_changes(mut batch, index, move checks, false) catch {
+                    previous_error => { notify(.Checking { changed: before }); fail previous_error }
+                }
+                if opts.picker_report { notify(.Scanning { agent: agent.clone(), changed: before }) }
+                fail e
+            }
+            if failure.is_none() { failure = .Some(e) }
+            notify(.Skipped { agent: agent.clone(), issue: refresh_issue(e) })
+            if job.same { let _ = visible.insert_str_view(agent) }
+            continue
+        }
+        succeeded = true
+        let _ = visible.insert_str_view(agent)
+        if !job.same {
+            changed = true
+            set_store_path(mut sources, agent, job.root)
+        }
+        if opts.picker_report && count > 1 { notify(.Scanning { agent: agent.clone(), changed: before }) }
+        let elapsed = job.elapsed
+        let started = if trace { std.perf.now_ns() } else { 0u64 }
+        let independent = stage_store(mut batch, mut checks, index, move job, opts.rebuild, mut sources, mut changed)?
+        if trace {
+            timings.push(ScanTiming {
+                agent: if agent.is_empty() { "fixtures" } else { agent.clone() },
+                changed: batch.documents.len() - before, elapsed: elapsed + (std.perf.now_ns() - started),
+            })
+        }
+        if !independent { progressive = false }
+    }
+    if !succeeded && failure is .Some(e) { fail e }
+    if opts.picker_report { notify(.Checking { changed: batch.documents.len() }) }
+    progressive = reconcile_changes(mut batch, index, move checks, progressive)?
+    if trace { report_timings(move timings, batch.deletes, notify) }
+    // An unfiltered inventory may legitimately have no stores. An explicit
+    // agent or a changed source root still needs a matching checkpoint.
+    if mode is .Cached && visible.len() == 0 &&
+        (opts.agent.is_some() || !sources.roots.is_empty() || generation == 0) { fail .NotFound }
+    let publish = !cached && (changed || !batch.documents.is_empty() || !batch.deletes.is_empty() ||
+                              generation == 0 || (opts.rebuild && tallyho.stats(index).documents == 0))
+    if repairing_session_columns(index, batch)? { progressive = false }
+    let report = RefreshReport { changed: batch.documents.len(), deleted: batch.deletes.len() }
+    if publish {
+        // The batch now owns its inputs. Release the reader before
+        // constructing postings or pinning a rescan.
+        tallyho.close(std.mem.replace(mut index, tallyho.empty()))
+        publish_refresh(root, move batch, std.json.encode(sources), progressive, opts.rebuild, notify)?
+        notify(.Reloading)
+        let next = open_previous(root, .Cached)?
+        tallyho.close(std.mem.replace(mut index, move next))
+    }
+    let restricted = !visible.contains("") && visible.len() != sources.roots.len()
+    let disk = if opts.stats { session_disk(root)? } else { 0u64 }
+    let merge = publish && merge_due(generation, tallyho.stats(index), progressive)
+    Sessions { index, visible, restricted, location: root.clone(), disk, merge, report }
+}
+
+// Missing keys pass an exclusion-only predicate. Validate the required
+// columns before publication, allowing a rebuild to repair every bad row
+// together. session_document supplies these fields for every new row.
+priv fn repairing_session_columns(index: tallyho.Index, batch: tallyho.Batch) -> bool fails { bsqlite.Error } {
+    for field in [tallyho.FastField.Keyword("agent"), .Keyword("dir_lower"), .Number("stamp")] {
+        let complete = tallyho.fast_complete(index, field) catch { e => fail session_error(e) }
+        if complete { continue }
+        if batch.documents.is_empty() && batch.deletes.is_empty() { fail .Corrupt }
+        let changed = Set.new<str>()
+        for doc in batch.documents { let _ = changed.insert_str_view(doc.id) }
+        for key in batch.deletes { let _ = changed.insert_str_view(key) }
+        let _ = tallyho.visit_headers(index) { key, tags, numbers =>
+            if !changed.contains(key) {
+                let _ = session_tag(tags, "agent")?
+                let _ = session_tag(tags, "dir_lower")?
+                let _ = session_number(numbers, "stamp")?
+            }
+            true
+        }?
+        return true
+    }
+    false
+}
+
+priv fn demo_sessions(now: i64) -> Sessions fails { bsqlite.Error } {
+    let index = tallyho.in_memory(demo(now)) catch { e => fail session_error(e) }
+    let visible = Set.new<str>()
+    let _ = visible.insert("")
+    Sessions { index, visible, restricted: false, location: "memory", disk: 0 }
+}
+
+priv fn explicit_utc() -> bool needs { std.sys.Env } {
+    if !std.os.linux() || std.sys.Env.var_bytes("TZDIR").is_some() { return false }
+    let tz = std.sys.Env.var_non_empty("TZ") ?? ""
+    tz == "UTC" || tz == "UTC0" || tz == "GMT0"
+}
+
+priv fn cached_sessions(opts: Options, mode: SessionRead, notify: RefreshEvent -> ()) -> Sessions
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    // The initial open has already prepared the directory. On retries
+    // recheck its permissions without trying to create it again.
+    let root = session_root(opts, opts.no_refresh || mode is .Refresh)?
+    let supplied: Option<Sources> = if mode is .Refresh { .None } else {
+        .Some(desired_sources(opts, mode is .Initial, notify)?)
+    }
+    let sessions = read_sessions(root, move supplied, opts, mode) { _ => () }?
+    sessions.utc = explicit_utc()
+    move sessions
+}
+
+fn load_sessions(opts: Options, background: bool) -> Sessions
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    if opts.demo { return demo_sessions(std.sys.Clock.wall().ns)? }
+    if background { return cached_sessions(opts, .Initial) { _ => () }? }
+    if opts.no_refresh { return cached_sessions(opts, .Cached) { event => send_refresh(opts, event) }? }
+    let root = session_root(opts, false)?
+    let lock = refresh_lock(root, opts)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // A previous refresher may have changed generations while we waited.
+    // Discover the stores under the same lock as the checkpoint and scan.
+    send_refresh(opts, .Discovering)
+    let sources = desired_sources(opts, false) { event => send_refresh(opts, event) }?
+    send_refresh(opts, .Opening)
+    let sessions = read_sessions(root, .Some(move sources), opts, .Scan) { event => send_refresh(opts, event) }?
+    sessions.utc = explicit_utc()
+    move sessions
+}

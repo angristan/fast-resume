@@ -1,0 +1,63 @@
+namespace fr
+
+test "Codex excludes large tool output between a short prompt and a long reply" {
+    let prompt = r#"{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}"#
+    let tool = r#"{"type":"response_item","payload":{"type":"function_call_output","output":"DATA"}}"#
+    let data = "$prompt\n${tool.replace("DATA", std.text.repeat("x", 4096))}"
+    let .Parsed(doc) = transcript("codex", "test.jsonl", 1, data) else { fail bsqlite.Error.Mismatch }
+    assert doc.body == "» hi\n"
+    let reply = r#"{"type":"response_item","payload":{"role":"assistant","content":"TEXT"}}"#
+    let text = std.text.repeat("café ", 1024)
+    let .Parsed(full) = transcript("codex", "test.jsonl", 1, "$data\n${reply.replace("TEXT", text)}") else { fail bsqlite.Error.Mismatch }
+    assert full.body == "» hi\n  $text\n"
+}
+
+test "transcript reads complete JSON lines and honors the last decoded key" {
+    let prompt = r#"{"type":null,"t\u0079pe":"event_msg","payload":[],"payload":{"message":1,"message":"  café \ud83d\udc08  ","type":"user_message"},"other":[{},1e400]}"#
+    let reply = r#"{"payload":{"content":["first",{"type":"tool","text":1},{"text":"\u03bb\nline"}],"role":"assistant"},"type":"response_item"}"#
+    let data = "\t\r\n$prompt\r\n\n{}\n$reply"
+    let .Parsed(doc) = transcript("codex", "rollout-test.jsonl", 1, data) else { fail bsqlite.Error.Mismatch }
+    assert doc.title == "café 🐈"
+    assert doc.body == "»   café 🐈  \n  first\nλ\nline\n"
+    assert doc.turns == 1
+    for bad in [r#"{"unknown":[1,]}"#, r#"{"role":"user","role":null}"#, r#"{"type":"event_msg"}"#,
+        r#"{"payload":{"role":false}}"#, r#"{"extra":"\u00ZZ"}"#, "{}{}", "{"] {
+        assert transcript("codex", "test.jsonl", 1, "$data\n$bad") is .Retain
+    }
+    assert transcript("codex", "test.jsonl", 1, "$prompt\r$reply") is .Retain
+}
+
+test "Codex collapses labeled images and validates even filtered prompts" {
+    let image = r#"{"type":"response_item","payload":{"role":"user","type":"message","content":[{"type":"input_text","text":"<image>"},{"type":"input_image"},{"type":"input_text","text":"</image>"}]}}"#
+    let skip = r#"{"type":"response_item","payload":{"role":"user","type":"message","content":["skip","<skill>hidden</skill>"]}}"#
+    let user = r#"{"type":"response_item","payload":{"role":"user","type":"message","content":["  hi  ",{"type":"output_text","text":false},{"text":null},{"text":"again"}]}}"#
+    let .Parsed(doc) = transcript("codex", "test.jsonl", 1, "$image\n$skip\n$user\n") else { fail bsqlite.Error.Mismatch }
+    assert doc.title == "[Image]"
+    assert doc.body == "» [Image]\n» hi\n» again\n"
+    assert doc.turns == 3
+    let plain = r#"{"type":"response_item","payload":{"role":"user","type":"message","content":"  hello  "}}"#
+    let .Parsed(raw) = transcript("codex", "test.jsonl", 1, plain) else { fail bsqlite.Error.Mismatch }
+    assert raw.body == "»   hello  \n" && raw.title == "hello"
+    let bad = r#"{"type":"response_item","payload":{"role":"user","content":["<skill>hidden</skill>",{"role":null}]}}"#
+    assert transcript("codex", "test.jsonl", 1, "$image\n$bad") is .Retain
+    let meta = r#"{"type":"session_meta","payload":{"source":{"subagent":null}}}"#
+    assert transcript("codex", "test.jsonl", 1, "$meta\n{") is .Hidden
+}
+
+test "Claude transcripts keep title precedence, metadata exclusions and exact part whitespace" {
+    let user = r#"{"type":"user","message":{"content":"  hello  "},"cwd":"/repo"}"#
+    let reply = r#"{"type":"assistant","message":{"content":[{"type":"output_text","text":1},{"type":"text","text":"  ok "},"",{"text":"終"}]}}"#
+    let meta = r#"{"type":"user","isMeta":true,"message":null}"#
+    let custom = r#"{"type":"custom-title","customTitle":"  custom  "}"#
+    let ai = r#"{"type":"ai-title","aiTitle":"ignored"}"#
+    let .Parsed(doc) = transcript("claude", "test.jsonl", 1, "$user\n$meta\n$reply\n$custom\n$ai\r") else { fail bsqlite.Error.Mismatch }
+    assert doc.id == "test" && doc.directory == "/repo"
+    assert doc.renamed && doc.title == "  custom  "
+    assert doc.turns == 2 && doc.body == "»   hello  \n    ok \n終\n"
+}
+
+test "lenient parts ignore invalid text without dropping neighboring text" {
+    let row = std.json.Value.parse(r#"{"content":["one",{"text":42},{"type":"tool","text":"hidden"},{"text":"two"}]}"#)?
+    assert read_parts(row, false, false)? == "one\ntwo"
+    assert (try read_parts(row, false, true)) is .Err(.Mismatch)
+}

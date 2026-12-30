@@ -1,0 +1,848 @@
+namespace fr
+
+struct Picker {
+    query: str
+    initial: Option<str> = .None
+    hits: Vec<Entry>
+    total: u64 = 0
+    ranked_query: Option<str> = .None
+    ranked_at: i64 = 0
+    generation: u64 = 0
+    problem: str = ""
+    selected: u64 = 0
+    // A refresh may displace a selected result beyond the loaded page.
+    // Require navigation or an edit before acting on a different row.
+    lost_selection: bool = false
+    top: u64 = 0
+    preview: bool = true
+    cursor: u64 = 0
+    pane: Preview = Preview {}
+    help: bool = false
+    light: bool = false
+    prompt: bool = false
+    approve: bool = false
+    notice: str = ""
+    refreshing: bool = false
+    copying: bool = false
+    clicked: u64 = std.u64.MAX
+    clicked_at: u64 = 0
+    tabs: Vec<AgentTab> = []
+    areas: Vec<TabArea> = []
+    home: str = ""
+    refresh_status: str = ""
+    search_ns: u64 = 0
+    notice_until: u64 = 0
+    highlight: Vec<str> = []
+    art: bool = false
+    mouse_x: u64 = std.u64.MAX
+    mouse_y: u64 = std.u64.MAX
+}
+
+priv fn search_words(query: str) -> Vec<str> {
+    // Highlighting is optional. A failed query is reported by refresh_hits.
+    let .Ok(words) = try tallyho.analyze(parse_filters(query).text, tallyho.Analyzer {}) else { return [] }
+    let seen = Set.new<str>()
+    let unique: Vec<str> = []
+    for word in move words {
+        if !word.is_empty() && seen.insert_str_view(word) { unique.push(move word) }
+    }
+    move unique
+}
+
+priv fn needs_prompt(agent: str, opts: Options, bypass: bool) -> bool {
+    !opts.demo && opts.fixtures is .None && !opts.print_command && !bypass &&
+        agent != "pi" && agent != "opencode" && agent != "fx" && agent != "copilot-vscode" && agent != "vibe"
+}
+
+priv fn set_hits(mut state: Picker, move found: Matches, now: i64) {
+    state.ranked_at = now
+    state.ranked_query = .Some(state.query.clone())
+    let Matches { hits, total } = move found
+    state.total = total
+    state.hits = move hits
+    state.highlight = search_words(state.query)
+    state.clicked = std.u64.MAX
+    state.selected = 0
+    state.lost_selection = false
+    state.top = 0
+    if state.hits.is_empty() { state.pane = Preview {} }
+    state.problem = ""
+}
+
+priv struct SearchJob {
+    started: u64
+    generation: u64
+    query: str
+    initial: Option<str>
+    now: i64
+    limit: u64
+    expand: bool
+}
+
+priv fn search_request(mut state: Picker, expand: bool) -> Option<SearchJob> needs { std.sys.Clock } {
+    if expand {
+        if state.hits.len() == state.total || state.selected + 20 < state.hits.len() || !state.problem.is_empty() { return .None }
+    } else {
+        if state.problem.is_empty() && state.ranked_query is .Some(previous) && previous == state.query { return .None }
+    }
+    state.generation += 1
+    .Some(SearchJob { started: std.perf.now_ns(), generation: state.generation, expand, query: state.query.clone(), initial: state.initial.clone(),
+        now: if expand { state.ranked_at } else { std.sys.Clock.wall().ns },
+        limit: if expand { state.hits.len() + 100 } else { 100 } })
+}
+
+priv fn search_page(data: Sessions, opts: Options, job: SearchJob, stop: std.sync.WaitFlag = std.sync.WaitFlag.new())
+    -> Result<Matches, tallyho.Error> needs { std.sys.Clock } {
+    try rank(data, opts, job.query, job.now, 0, job.limit, true, job.initial, stop)
+}
+
+priv fn apply_page(mut state: Picker, job: SearchJob, move found: Result<Matches, tallyho.Error>) {
+    if state.generation != job.generation { return }
+    state.search_ns = std.perf.now_ns() - job.started
+    match move found {
+        .Ok(page) => {
+            if !job.expand { set_hits(mut state, move page, job.now); return }
+            let Matches { hits, total } = move page
+            state.hits = move hits
+            state.total = total
+        },
+        .Err(e) => { state.problem = query_error(e); state.clicked = std.u64.MAX },
+    }
+}
+
+// Navigation in the same read as an edit needs the new page immediately.
+priv fn refresh_hits(sessions: Sessions, opts: Options, mut state: Picker) needs { std.sys.Clock } {
+    if search_request(mut state, false) is .Some(job) {
+        apply_page(mut state, job, search_page(sessions, opts, job))
+    }
+}
+
+// A burst can cross the loaded page and activate a row before another
+// frame. Resolve that boundary against the same snapshot and ranking time.
+priv fn move_down(data: Sessions, opts: Options, mut state: Picker, step: u64) needs { std.sys.Clock } {
+    let target = state.selected + step
+    if target >= state.hits.len() && search_request(mut state, true) is .Some(job) {
+        apply_page(mut state, job, search_page(data, opts, job))
+    }
+    if !state.hits.is_empty() { state.selected = std.num.min<u64>(target, state.hits.len() - 1) }
+}
+
+// Install the new snapshot even if a query exceeds a limit for the first
+// time. Clearing the query must immediately see the new generation.
+priv fn replace_sessions(mut sessions: Sessions, mut state: Picker, opts: Options)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let fresh = cached_sessions(opts, .Refresh) { _ => () }?
+    errdefer close_sessions(move fresh)
+    let now = std.sys.Clock.wall().ns
+    let limit = std.num.max<u64>(100, state.hits.len())
+    let started = std.perf.now_ns()
+    let problem = ""
+    let found = rank(fresh, opts, state.query, now, 0, limit, true, state.initial) catch {
+        e => {
+            if !(e is .Invalid || e is .Limit) { fail session_error(e) }
+            problem = query_error(e)
+            Matches { hits: [], total: 0 }
+        }
+    }
+    state.search_ns = std.perf.now_ns() - started
+    close_sessions(std.mem.replace(mut sessions, move fresh))
+    state.pane.stale = true
+    state.tabs = agent_tabs(sessions)
+    state.generation += 1
+    replace_hits(mut state, move found, now)
+    state.problem = move problem
+}
+
+priv fn replace_hits(mut state: Picker, move found: Matches, now: i64) {
+    let lost = state.lost_selection
+    let previous = state.selected
+    let old: Option<Entry> = if state.hits.is_empty() || lost { .None } else { .Some(state.hits[previous].clone()) }
+    set_hits(mut state, move found, now)
+    if old.is_none() && !lost { return }
+    // A later publication may fill a temporarily empty page. The old
+    // choice still cannot authorize a different command in that case.
+    if state.hits.is_empty() { state.lost_selection = true; return }
+    if old is .Some(entry) {
+        for i in 0..state.hits.len() {
+            let hit = state.hits[i]
+            if hit.agent != entry.agent || hit.id != entry.id { continue }
+            // A stable session ID may now resolve to a different command.
+            state.selected = i
+            state.lost_selection = hit.directory != entry.directory || hit.yolo != entry.yolo
+            return
+        }
+    }
+    state.selected = std.num.min(previous, state.hits.len() - 1)
+    state.lost_selection = true
+}
+
+priv fn run_job(reader: std.sync.Mutex<Sessions>, opts: Options, job: SearchJob,
+                stop: std.sync.WaitFlag, done: std.sync.WaitFlag)
+    -> Result<Matches, tallyho.Error> needs { std.sys.Clock } {
+    let found = reader.with { mut data => search_page(data, opts, job, stop) }
+    done.notify_all()
+    move found
+}
+
+priv fn paste(mut state: Picker, screen: terminal.Screen, span: std.bytes.Span) {
+    let start = span.off.to_u64()
+    let end = start + span.len.to_u64()
+    if end <= screen.rx.len() {
+        let text = (try std.text.from_utf8_slice(screen.rx.view_of()[start..end])).ok() ?? ""
+        insert_text(mut state, terminal.sanitize(text))
+    }
+}
+
+priv fn picker_event(mut screen: terminal.Screen, input: [u8]) -> terminal.Event {
+    let event = screen.read_event(input)
+    // Screen handles XTVERSION. DA1 extensions and Kitty graphics need
+    // the decoder's original frame, before the next read compacts it.
+    if event is .DeviceAttrs || (event is .Unknown && screen.keys.last_raw_protocol is .Some(.Apc)) {
+        let _ = screen.caps.apply_decoded(screen.keys, event, screen.rx.view_of())
+    }
+    event
+}
+
+// Save at most one action. Its remaining events stay in the decoder until
+// the current query has been ranked. A saved action still predates its paint.
+priv fn collect_edits(mut state: Picker, mut host: terminal.Host, mut screen: terminal.Screen,
+    mut frame: u64, mut saved: terminal.Event, stop: std.sync.WaitFlag, done: std.sync.WaitFlag)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let input: [u8; 4096] = [0u8; 4096]
+    let redraw = true
+    // Park until completion, checking for new input every millisecond.
+    // Always drain one bounded read before accepting even a fast result.
+    loop {
+        let ready = done.wait_timeout(1_000_000)
+        if !ready && redraw && screen.grid.cols >= 24 && screen.grid.rows >= 10 {
+            draw_search(mut screen.grid, state, palette(state.light))
+            frame += 1
+            let bytes = screen.present(frame)
+            if !host.show(mut screen, bytes) { break }
+            redraw = false
+        }
+        host.sync_input_deadline(screen.wait_deadline(0))
+        let got = host.read(std.perf.now_ns(), mut input)
+        if got < 0 { break }
+        screen.keys_from_host(host)
+        loop {
+            let event = picker_event(mut screen, input[0..got.to_u64()])
+            if event is .None { break }
+            // These coordinates refer to the results still on screen.
+            // Replaying them on the new page could launch another session.
+            if result_mouse(event) { state.clicked = std.u64.MAX; continue }
+            let cursor = state.cursor
+            if event is .Paste { span } {
+                paste(mut state, screen, span)
+            } else if event is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE &&
+                screen.grid.cols >= 24 && screen.grid.rows >= 10 && edit(mut state, code, mods) {
+                state.notice = ""
+            } else {
+                // edit also handles cursor motion, returning false. Replay
+                // that motion exactly once in the main loop.
+                state.cursor = cursor
+                saved = event
+                if cancelling(saved) { stop.notify_all() }
+                return
+            }
+            state.clicked = std.u64.MAX
+            state.generation += 1
+            stop.notify_all()
+            redraw = true
+        }
+        if ready { break }
+    }
+}
+
+// A wheel report can move the selection, even if its coordinates used
+// to point into a preview that is no longer visible.
+priv fn result_mouse(event: terminal.Event) -> bool {
+    let .Mouse { kind, button, .. } = event else { return false }
+    kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN ||
+        (kind == terminal.MOUSE_PRESS && button == 0)
+}
+
+priv fn cancelling(event: terminal.Event) -> bool {
+    if event is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+        return code == terminal.KEY_ESCAPE || ((mods & terminal.MOD_CTRL) != 0 && code == 99)
+    }
+    false
+}
+
+@derive(Copy)
+priv enum PromptInput { Ready, Redraw, Quit }
+
+// Discard input queued before the prompt finished painting, including
+// decoder leftovers from the activation and split escapes.
+// Bound both the number of reads and each wait for an incomplete frame.
+priv fn before_prompt(mut state: Picker, mut host: terminal.Host, mut screen: terminal.Screen, opts: Options)
+    -> PromptInput needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let input: [u8; 4096] = [0u8; 4096]
+    let got = 0i64
+    let redraw = false
+    for _ in 0..16 {
+        loop {
+            let event = picker_event(mut screen, input[0..got.to_u64()])
+            if event is .None { break }
+            if cancelling(event) {
+                if event is .Key { code, .. } && code == terminal.KEY_ESCAPE {
+                    state.prompt = false
+                    redraw = true
+                } else { return .Quit }
+            }
+            if event is .Resize { .. } { redraw = true }
+            if event is .Background { light, .. } && opts.theme is .Some(theme) && theme == "auto" {
+                state.light = light
+                redraw = true
+            }
+        }
+        let pending = screen.wait_deadline(0)
+        host.sync_input_deadline(pending)
+        let now = std.perf.now_ns()
+        let deadline = if pending == 0 { now } else { std.num.min(pending, now + 50000000u64) }
+        got = host.read(deadline, mut input)
+        if got < 0 { return .Quit }
+        if got == 0 && pending == 0 { return if redraw { .Redraw } else { .Ready } }
+        screen.keys_from_host(host)
+    }
+    .Quit
+}
+
+// One in-flight generation and the live editor as its only replacement.
+// Joining before returning also fences snapshot replacement and handoff.
+priv fn search_edits(mut data: Sessions, opts: Options, mut state: Picker, mut host: terminal.Host,
+    mut screen: terminal.Screen, mut frame: u64, mut saved: terminal.Event, expand: bool)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let paging = expand
+    loop {
+        let .Some(job) = search_request(mut state, paging) else { return }
+        if state.help || explicit_single_worker() || std.tasks.Tasks.width() == 1 {
+            apply_page(mut state, job, search_page(data, opts, job))
+            return
+        }
+        // Sessions is Portable but its mapped segments cannot be borrowed
+        // across tasks. Move it into a scoped lock; the UI only edits text.
+        let vacant = Sessions { index: tallyho.empty(), visible: Set.new(), restricted: false, location: "", disk: 0 }
+        let reader = std.sync.Mutex.new(std.mem.replace(mut data, move vacant))
+        let stop = std.sync.WaitFlag.new()
+        let done = std.sync.WaitFlag.new()
+        let found = scope {
+            let task = fork { run_job(reader, opts, job, stop, done) }
+            collect_edits(mut state, mut host, mut screen, mut frame, mut saved, stop, done)
+            task.join_ok()
+        }
+        close_sessions(std.mem.replace(mut data, std.sync.Mutex.into_inner(move reader)))
+        if cancelling(saved) { return }
+        apply_page(mut state, job, move found)
+        if state.generation == job.generation { return }
+        if saved is .None { paging = false; continue }
+        refresh_hits(data, opts, mut state)
+        return
+    }
+}
+
+priv const FAST_CHECK_NS: u64 = 16_000_000
+priv const REFRESH_CHECK_NS: u64 = 250_000_000
+
+// Retry a snapshot read quickly only when the picker has no snapshot
+// and the shared lease is busy. A missing cache may take time to build.
+priv fn refresh_interval(generation: u64, result: Result<(), bsqlite.Error>) -> u64 {
+    if generation == 0 && result is .Err(.Busy) { FAST_CHECK_NS } else { REFRESH_CHECK_NS }
+}
+
+// Coalesce progress records while input or a confirmation pins the old page.
+// The manifest still decides whether a newer generation is available.
+priv fn snapshot_due(state: Picker, saved: terminal.Event, mut progress: RefreshProgress,
+                     now: u64, next_check: u64) -> bool {
+    if !state.refreshing || state.prompt || !(saved is .None) { return false }
+    std.mem.take(mut progress.check_generation) || now >= next_check
+}
+
+priv fn refresh_deadline(state: Picker, progress: RefreshProgress, now: u64, next_check: u64,
+                         completed: Option<bool>) -> u64 {
+    if !state.refreshing || (state.prompt && completed.is_some()) { return 0 }
+    // Keep reaping a running child during a prompt. Ignore an expired
+    // snapshot check until the prompt releases its selected session.
+    let tick = now + 100_000_000u64
+    if state.prompt { return tick }
+    // Poll the progress pipe more often for short refreshes. Long scans
+    // and merges keep the normal tick, even if the child has more to do.
+    if completed.is_none() && !progress.merging && std.u64.saturating_sub(now, progress.started) < 500_000_000 {
+        tick = now + FAST_CHECK_NS
+    }
+    next_deadline(tick, next_check)
+}
+
+priv const SEARCH_PENDING: str = "searching; press again when results update"
+
+priv fn notice(mut state: Picker, move message: str) {
+    state.notice = move message
+    state.notice_until = std.perf.now_ns() + 5_000_000_000
+}
+
+priv fn show_refresh_failure(mut state: Picker, progress: RefreshProgress) {
+    state.refresh_status = "refresh failed"
+    state.notice = refresh_failure(progress)
+    state.notice_until = 0
+}
+
+priv fn next_deadline(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) }
+}
+
+priv fn expire_notice(mut state: Picker, now: u64) {
+    if state.notice_until != 0 && now >= state.notice_until {
+        state.notice = ""
+        state.notice_until = 0
+    }
+}
+
+priv fn hand_pointer(state: Picker, cols: u64, rows: u64) -> bool {
+    if state.help || cols < 24 || rows < 10 { return false }
+    let x = state.mouse_x
+    let y = state.mouse_y
+    if state.prompt {
+        let target = dialog_click(cols, rows, x, y)
+        return target is .Normal || target is .Yolo
+    }
+    let list = picker_layout(cols, rows, state.preview).results
+    tab_at(state.areas, x, y).is_some() || result_at(list, state.top, state.hits.len(), x, y).is_some()
+}
+
+// Present one frame, including any graphics outside the terminal cell grid.
+// Build it before writing so even terminals without synchronized output
+// don't have to wait for the next image between erase and redraw.
+priv fn present_picker(mut screen: terminal.Screen, frame: u64, prior_protocol: str, protocol: str, size: terminal.Winsize,
+                       previous: Vec<Logo>, logos: Vec<Logo>, reset: bool, mut cache: Map<str, str>) -> u64 {
+    if (previous.is_empty() && logos.is_empty()) || (!reset && protocol == "kitty" && previous == logos) {
+        return screen.present(frame)
+    }
+    let erase = if reset { clear_logos(prior_protocol, previous, size, screen) }
+        else { clear_logos(protocol, previous, size, screen, logos) }
+    let paint = if reset { draw_logos(protocol, logos, size, screen.grid, mut cache) }
+        else { draw_logos(protocol, logos, size, screen.grid, mut cache, previous) }
+    if erase.is_empty() && paint.is_empty() { return screen.present(frame) }
+
+    // Let the outer frame own mode 2026. A nested end would expose the
+    // text before the replacement graphics arrive.
+    let sync = screen.enc.sync
+    screen.enc.sync = false
+    let bytes = screen.present(frame)
+    screen.enc.sync = sync
+    let out = std.bytes.Bytes.with_capacity(erase.len() + bytes + paint.len() + 16)
+    if sync { terminal.write_private_mode(mut out, 2026, true) }
+    out.push_str(erase)
+    out.push_bytes(screen.out.view_of()[0..bytes])
+    out.push_str(paint)
+    if sync { terminal.write_private_mode(mut out, 2026, false) }
+    screen.out = move out
+    screen.out.len()
+}
+
+priv fn release_visuals(mut host: terminal.Host, screen: terminal.Screen, protocol: str, logos: Vec<Logo>, hand: bool)
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !logos.is_empty() { let _ = host.write(clear_logos(protocol, logos, host.size(), screen)) }
+    if hand { let _ = host.write("\x1b]22;default\x07") }
+}
+
+fn select_session(mut data: Sessions, opts: Options, mut host: terminal.Host, caps: terminal.Caps,
+                  background: bool, initial: Option<str>, mut progress: RefreshProgress) -> Option<Summary>
+    needs { std.tasks.Tasks, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let size = host.size()
+    let light = opts.theme is .Some(mode) && mode == "light"
+    let screen = terminal.Screen.from_caps(caps, if light { .Light } else { .Dark }, size.ws_col, size.ws_row)
+    let automatic = automatic_images(opts)
+    if automatic && probe_images(caps) { screen.keys.options.max_string_bytes = 4096 }
+    let query = opts.query.clone() ?? ""
+    let cursor = query.len
+    let hint = image_protocol(opts)
+    let protocol = ""
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let state = Picker { query, initial: initial.clone(), hits: [], cursor, light, refreshing: background,
+        tabs: agent_tabs(data), home }
+    override_initial(mut state)
+    refresh_hits(data, opts, mut state)
+    let last_art: Vec<Logo> = []
+    let payloads = Map.new<str, str>()
+    let hand = false
+    defer release_visuals(mut host, screen, protocol, last_art, hand)
+    let first_failure = ""
+    let last_width = 0u64
+    let load_art = true
+    let pending_refresh = background
+    let slot: Option<std.sys.IoChild> = .None
+    defer stop_child(move slot)
+    let owner: Option<std.sys.IoChild> = .None
+    defer stop_child(move owner)
+    let completed: Option<bool> = .None
+    let scoped = false
+    let partial = false
+    let next_check = 0u64
+    let until = 0u64
+    let retrying = "Could not read the latest results. Retrying."
+    let input: [u8; 4096] = [0u8; 4096]
+    let frame = 0u64
+    let saved: terminal.Event = .None
+    let painted = state.generation
+    let stale = true
+    let split = false
+    let opening = false
+    loop {
+        if owner.is_some() && !poll_clipboard(mut owner) { notice(mut state, "Clipboard helper stopped.") }
+        // Reap the child on time even while a confirmation pins the selected row.
+        if !pending_refresh && state.refreshing && completed is .None {
+            completed = poll_refresh(mut slot, until, mut progress)
+            if completed.is_some() { next_check = 0 }
+            if completed is .Some(true) && !progress.skipped.is_empty() {
+                state.notice = "Only readable stores refreshed. ${progress.skipped}."
+                state.notice_until = 0
+            }
+            // Retry the original -a scope even if a tab or typed filter
+            // has since replaced the visible agent.
+            if completed is .Some(false) {
+                if progress.requested_failed { partial = true }
+                if !scoped && initial.is_some() && std.perf.now_ns() < until {
+                    scoped = true
+                    first_failure = progress.failure.clone()
+                    progress = RefreshProgress { started: progress.started, phase: "retrying requested agent",
+                        timings: std.mem.take(mut progress.timings) }
+                    stop_child(std.mem.replace(mut slot, start_refresh(initial)))
+                    completed = .None
+                } else {
+                    // Report the failure now. Only replacement of the
+                    // selected snapshot must wait for the dialog to close.
+                    show_refresh_failure(mut state, progress)
+                }
+            }
+        }
+        if !pending_refresh && state.refreshing && !(completed is .Some(false)) {
+            state.refresh_status = if state.prompt && completed is .Some(true) {
+                "results ready; close dialog to load"
+            } else { refresh_progress(progress, std.perf.now_ns()) }
+        }
+        if !pending_refresh && snapshot_due(state, saved, mut progress, std.perf.now_ns(), next_check) {
+            // A rename can precede the directory sync, and another writer
+            // can win the lease even after our child exits. Retry either
+            // case without blocking input or replacing the pinned view.
+            let current = tallyho.stats(data.index).generation
+            let interval = REFRESH_CHECK_NS
+            let failed = completed is .Some(false)
+            // Generation zero is an empty initial view. Try the lease
+            // directly: the writer may still be creating CURRENT, and
+            // a failed child must not strand an existing cache.
+            // A failed scoped retry can follow a successful publication
+            // for the other stores while a dialog pinned this generation.
+            if failed && current != 0 && !partial { state.refreshing = false }
+            else if completed.is_some() || current == 0 || ((try tallyho.committed_generation(data.location)) is .Ok(generation) &&
+                    generation > current) {
+                let result = try replace_sessions(mut data, mut state, opts)
+                if result.is_ok() { load_art = true }
+                interval = refresh_interval(current, result)
+                if result.is_ok() && state.notice == retrying { state.notice = "" }
+                if completed.is_some() {
+                    if !(result is .Err(.Busy)) || std.perf.now_ns() >= until {
+                        state.refreshing = false
+                        if !failed && result is .Err(e) {
+                            progress.failure = "reloading index: ${issue_label(refresh_issue(e))}"
+                            show_refresh_failure(mut state, progress)
+                        } else if !failed {
+                            let total = state.tabs[0].count
+                            state.refresh_status = refresh_label(total, progress.report)
+                            if scoped {
+                                state.notice = "Requested agent refreshed on retry. First attempt: $first_failure."
+                                state.notice_until = 0
+                            }
+                        }
+                    }
+                } else if result is .Err(e) && !(e is .Busy) && !(current == 0 && e is .NotFound) {
+                    state.notice = retrying.clone()
+                }
+            }
+            next_check = std.perf.now_ns() + interval
+        }
+        if saved is .None && !state.prompt && !state.help {
+            search_edits(mut data, opts, mut state, mut host, mut screen, mut frame, mut saved, true)
+        }
+        if cancelling(saved) { return .None }
+        expire_notice(mut state, std.perf.now_ns())
+        let next_protocol = if automatic { detected_protocol(screen.caps, hint) } else { hint.clone() }
+        if next_protocol != protocol {
+            // Tab hit areas can change with the layout. Never replay a
+            // queued click on the new geometry or scroll retained images.
+            stale = true
+            load_art = true
+            screen.enc.hard_scroll = false
+            terminal.invalidate(mut screen.grid)
+        }
+        if load_art {
+            size = host.size()
+            state.art = artwork_ready(next_protocol, state.tabs, size, mut payloads)
+            load_art = false
+        }
+        let previous_top = state.top
+        let art = draw(mut screen.grid, data, mut state)
+        if state.generation != painted || previous_top != state.top { stale = true }
+        if stale { state.clicked = std.u64.MAX }
+        frame += 1
+        let reset = screen.grid.cols != last_width || next_protocol != protocol
+        let bytes = present_picker(mut screen, frame, protocol, next_protocol, size, last_art, art, reset, mut payloads)
+        let got = 0i64
+        let queued = !(saved is .None)
+        // A terminal write can block. Input arriving during it still
+        // belongs to the old results, including on the very first frame.
+        if !host.show(mut screen, bytes) { return .None }
+        last_width = screen.grid.cols
+        protocol = move next_protocol
+        last_art = move art
+        if opening {
+            match before_prompt(mut state, mut host, mut screen, opts) {
+                .Quit => return .None,
+                .Redraw => {
+                    terminal.invalidate(mut screen.grid)
+                    opening = state.prompt
+                    load_art = true
+                    last_width = 0
+                    continue
+                },
+                .Ready => { opening = false; stale = false; split = false },
+            }
+        } else if saved is .None && stale {
+            // Drain one read per frame until the queue is empty.
+            // The decoder may still hold the start of an old mouse report.
+            let pending = screen.wait_deadline(0)
+            host.sync_input_deadline(pending)
+            got = host.read(std.perf.now_ns(), mut input)
+            if got < 0 { return .None }
+            queued = got > 0
+            stale = queued
+            split = !queued && pending != 0
+        }
+        let hover = hand_pointer(state, screen.grid.cols, screen.grid.rows)
+        if hover != hand {
+            hand = hover
+            if !host.write(if hand { "\x1b]22;pointer\x07" } else { "\x1b]22;default\x07" }) { return .None }
+        }
+        // Paint cached results before spawning. A failed spawn still needs
+        // a poll to trigger the scoped retry or report the failure.
+        if pending_refresh {
+            pending_refresh = false
+            progress.requested = initial.clone()
+            stop_child(std.mem.replace(mut slot, start_refresh(.None)))
+            let now = std.perf.now_ns()
+            progress.started = now
+            until = now + 120_000_000_000u64
+            next_check = now + (if tallyho.stats(data.index).generation == 0 { FAST_CHECK_NS } else { REFRESH_CHECK_NS })
+            if slot is .None { next_check = now }
+        }
+        painted = state.generation
+        let tick = refresh_deadline(state, progress, std.perf.now_ns(), next_check, completed)
+        if owner.is_some() { tick = next_deadline(tick, std.perf.now_ns() + 250_000_000) }
+        let animation = if state.preview && picker_layout(screen.grid.cols, screen.grid.rows, true).preview.h > 0 &&
+            screen.grid.cols >= 24 && screen.grid.rows >= 10 { state.pane.animate_at } else { 0u64 }
+        let deadline = screen.wait_deadline(next_deadline(next_deadline(tick, animation), state.notice_until))
+        if saved is .None {
+            if !queued {
+                host.sync_input_deadline(deadline)
+                got = host.read(deadline, mut input)
+                if got < 0 { return .None }
+            }
+            screen.keys_from_host(host)
+        }
+        // Coalesce text edits. Navigation may need an immediate search.
+        let edited = false
+        loop {
+            let event = if saved is .None { picker_event(mut screen, input[0..got.to_u64()]) } else { std.mem.replace(mut saved, .None) }
+            if event is .None { break }
+            let from_previous = split
+            split = false
+            if event is .Background { light, .. } && opts.theme is .Some(theme) && theme == "auto" { state.light = light; continue }
+            if event is .Resize { .. } { last_width = 0; load_art = true; stale = true; continue }
+            if event is .Paste { span } && !state.prompt && !state.help {
+                paste(mut state, screen, span)
+                edited = true
+                continue
+            }
+            let activate = false
+            if event is .Mouse { kind, button, col, row, .. } {
+                let click = kind == terminal.MOUSE_PRESS && button == 0
+                let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+                let y = row.to_u64()
+                let x = col.to_u64()
+                state.mouse_x = x
+                state.mouse_y = y
+                if !click && !wheel { continue }
+                if stale || from_previous || queued || edited || state.generation != painted || screen.grid.cols < 24 || screen.grid.rows < 10 {
+                    state.clicked = std.u64.MAX
+                    continue
+                }
+                let previous = state.clicked
+                state.clicked = std.u64.MAX
+                if state.help {
+                    if click { state.help = false; stale = true }
+                    continue
+                }
+                if state.prompt {
+                    if !click { continue }
+                    let target = dialog_click(screen.grid.cols, screen.grid.rows, x, y)
+                    if target is .Inside { continue }
+                    state.prompt = false
+                    stale = true
+                    if target is .Dismiss { continue }
+                    let item = summary(state.hits[state.selected], target is .Yolo)
+                    if !state.copying { return .Some(item) }
+                    notice(mut state, copy_command(mut host, mut owner, item))
+                    continue
+                }
+                let layout = picker_layout(screen.grid.cols, screen.grid.rows, state.preview)
+                let n = state.hits.len()
+                if wheel {
+                    let down = kind == terminal.MOUSE_SCROLL_DOWN
+                    if contains_cell(layout.preview, x, y) {
+                        scroll_preview(data, mut state, screen.grid.cols, screen.grid.rows, down)
+                    } else if n > 0 && contains_cell(layout.results, x, y) {
+                        state.lost_selection = false
+                        if down { move_down(data, opts, mut state, 3) }
+                        else { state.selected -= std.num.min<u64>(3, state.selected) }
+                    }
+                    continue
+                }
+                if tab_at(state.areas, x, y) is .Some(i) {
+                    let name = state.tabs[i].name.clone()
+                    choose_agent(mut state, name)
+                    edited = true
+                    continue
+                }
+                let .Some(target) = result_at(layout.results, state.top, n, x, y) else { continue }
+                let time = std.perf.now_ns()
+                activate = previous == target && time - state.clicked_at <= 400000000
+                state.clicked = target
+                state.clicked_at = time
+                state.selected = target
+                state.lost_selection = false
+                if !activate { continue }
+            }
+            if activate { event = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS } }
+            let .Key { code, mods, kind, .. } = event else { continue }
+            if kind == terminal.KEY_RELEASE { continue }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+            if ctrl && code == 99 { return .None }
+            if screen.grid.cols < 24 || screen.grid.rows < 10 {
+                if code == terminal.KEY_ESCAPE { return .None }
+                continue
+            }
+            state.mouse_y = std.u64.MAX
+            state.clicked = std.u64.MAX
+            // A dialog can cover the entire footer. Its controls should
+            // not dismiss a refresh failure before the footer is visible.
+            if !state.prompt && !state.help {
+                state.notice = ""
+                state.notice_until = 0
+            }
+            if code == terminal.KEY_F1 { state.help = !state.help; stale = true; continue }
+            if state.help { if code == terminal.KEY_ESCAPE { state.help = false; stale = true }; continue }
+            if state.prompt {
+                if ctrl || (mods & terminal.MOD_ALT) != 0 { continue }
+                if code == terminal.KEY_ESCAPE { state.prompt = false; stale = true; continue }
+                if stale || from_previous || queued { continue }
+                if code == terminal.KEY_TAB { state.approve = !state.approve; continue }
+                if code == terminal.KEY_LEFT { state.approve = false; continue }
+                if code == terminal.KEY_RIGHT { state.approve = true; continue }
+                if code == terminal.KEY_ENTER || code == 121 || code == 89 || code == 110 || code == 78 {
+                    let yolo = code == 121 || code == 89 || (code == terminal.KEY_ENTER && state.approve)
+                    let item = summary(state.hits[state.selected], yolo)
+                    if !state.copying { return .Some(item) }
+                    state.prompt = false
+                    stale = true
+                    notice(mut state, copy_command(mut host, mut owner, item))
+                }
+                continue
+            }
+            if code == terminal.KEY_ESCAPE { return .None }
+            let up = code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP || (ctrl && code == 107)
+            let down = code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN || (ctrl && code == 106)
+            let copy = ctrl && code == 121
+            if code == terminal.KEY_ENTER || copy {
+                // A result selected by an edit has to appear in a complete frame
+                // before Enter or Ctrl+Y can act on it. This includes decoder
+                // leftovers, split events and keys saved during a worker search.
+                if edited || queued || stale || from_previous || state.generation != painted {
+                    notice(mut state, SEARCH_PENDING.clone())
+                    continue
+                }
+                if state.lost_selection || !state.problem.is_empty() || state.hits.is_empty() { continue }
+                let entry = state.hits[state.selected]
+                if !valid_destination(entry.agent, entry.id, entry.directory) {
+                    notice(mut state, "Invalid session ID or directory")
+                    continue
+                }
+                let bypass = resume_bypass(entry, opts.yolo)
+                if needs_prompt(entry.agent, opts, bypass) {
+                    state.copying = copy
+                    state.prompt = true
+                    state.approve = false
+                    opening = true
+                    break
+                }
+                let item = summary(entry, bypass)
+                if !copy { return .Some(item) }
+                notice(mut state, copy_command(mut host, mut owner, item))
+                continue
+            }
+            let scroll = (mods & terminal.MOD_ALT) != 0 && (code == 43 || code == 45 || code == 61)
+            if edited && (up || down || scroll) {
+                refresh_hits(data, opts, mut state)
+                edited = false
+            }
+            if scroll {
+                scroll_preview(data, mut state, screen.grid.cols, screen.grid.rows, code == 45)
+                continue
+            }
+            // Only navigation on the newly displayed results can restore
+            // a selection invalidated by a refresh.
+            if (up || down) && state.lost_selection && (queued || stale || from_previous) { continue }
+            if up {
+                let step = if code == terminal.KEY_PAGE_UP { 10u64 } else { 1u64 }
+                if !state.hits.is_empty() { state.lost_selection = false }
+                state.selected -= std.num.min<u64>(step, state.selected)
+                continue
+            }
+            if down {
+                let step = if code == terminal.KEY_PAGE_DOWN { 10u64 } else { 1u64 }
+                if !state.hits.is_empty() { state.lost_selection = false }
+                move_down(data, opts, mut state, step)
+                continue
+            }
+            if ctrl && code == 112 { state.preview = !state.preview; stale = true; continue }
+            if edit(mut state, code, mods) { edited = true }
+        }
+        if edited { search_edits(mut data, opts, mut state, mut host, mut screen, mut frame, mut saved, false) }
+    }
+}
+
+fn pick(mut data: Sessions, opts: Options, background: bool, initial: Option<str>) -> u8
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Clock, std.sys.Stdio,
+        std.tasks.Tasks, std.sys.Process, std.sys.Fs, ResumePosix, std.sys.ProcSys } {
+    let auto_theme = opts.theme is .Some(theme) && theme == "auto"
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: true, kitty: false, probes: auto_theme })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("fr-blood: interactive mode requires a terminal; use --json for scripts")
+        return 2
+    }
+    let caps = picker_caps()
+    let probes = picker_probes(opts, caps, auto_theme)
+    if !probes.is_empty() && !host.write(probes.view_of()) {
+        let _ = terminal.Host.close(move host)
+        return 1
+    }
+    let progress = RefreshProgress {}
+    let choice = select_session(mut data, opts, mut host, caps, background, initial, mut progress)
+    if terminal.Host.close(move host) != 0 { return 1 }
+    // Keep diagnostic output out of the alternate screen.
+    for timing in progress.timings { std.sys.Stdio.eprintln(timing) }
+    if choice is .Some(item) {
+        if !opts.demo && opts.fixtures is .None && !opts.print_command { return launch(item) }
+        return emit(std.json.encode(item.resume_command))
+    }
+    0
+}

@@ -1,0 +1,338 @@
+namespace fr
+
+test "a refresh cannot silently change the selected working directory or permissions" {
+    let old = Entry { agent: "claude", id: "shared", path: "", marker: "", directory: "/one",
+        title: "before", stamp: 1, turns: 1, content_bytes: 0 }
+    for mode in ["title", "directory", "yolo"] {
+        let state = Picker { query: "", hits: [old.clone()] }
+        let next = old.clone()
+        next.title = "after"
+        if mode == "directory" { next.directory = "/two" }
+        if mode == "yolo" { next.yolo = true }
+        replace_hits(mut state, Matches { hits: [move next], total: 1 }, 2)
+        assert state.lost_selection == (mode != "title")
+    }
+}
+
+test "picker refresh through an empty result set cannot select a different command" {
+    let a = Entry { agent: "codex", id: "shared", path: "", marker: "", directory: "",
+        title: "a", stamp: 1, turns: 1, content_bytes: 0 }
+    let b = a.clone()
+    b.agent = "claude"
+    let state = Picker { query: "", hits: [] }
+    replace_hits(mut state, Matches { hits: [a.clone()], total: 1 }, 1)
+    assert !state.lost_selection
+    replace_hits(mut state, Matches { hits: [b.clone(), a.clone()], total: 2 }, 2)
+    assert state.selected == 1 && !state.lost_selection
+    replace_hits(mut state, Matches { hits: [], total: 0 }, 3)
+    assert state.lost_selection
+    replace_hits(mut state, Matches { hits: [b.clone()], total: 1 }, 4)
+    assert state.lost_selection
+    set_hits(mut state, Matches { hits: [move b], total: 1 }, 5)
+    assert !state.lost_selection && state.selected == 0
+}
+
+test "clipboard and resume reject the same invalid destinations" {
+    assert valid_destination("codex", "id", "/a directory")
+    assert valid_destination("fx", "-5", "")
+    assert !valid_destination("claude", "--help", "/repo")
+    assert !valid_destination("opencode", "a\x00b", "/repo")
+    assert !valid_destination("opencode", "id", "relative")
+    assert !valid_destination("codex", "id", "/bad\x00dir")
+}
+
+test "prefix clipping keeps valid UTF-8" {
+    assert prefix("hi🐛", 5) == "hi"
+    assert prefix("hi🐛", 6) == "hi🐛"
+    assert prefix("", 10) == ""
+}
+
+test "picker highlighting deduplicates tokens and omits the filters" {
+    assert search_words("agent:codex Fix café FIX! Café. checkout_test") == ["fix", "café", "checkout", "test"]
+}
+
+test "the demo ranks and previews the same Tallyho documents without opening a store" {
+    provide { std.sys.Clock.Live } {
+        let now = 1784111000000000000i64
+        let sessions = demo_sessions(now)?
+        defer close_sessions(move sessions)
+        assert tallyho.stats(sessions.index).documents == 6
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--demo"]) else { assert false; return }
+        for text in ["authentcation", "authhent", "tokem", "toekn", "refresh token", "title:authentication"] {
+            let found = rank(sessions, opts, text, now, 0, 1)?
+            assert found.total >= 1 && found.hits.len() == 1
+            let entry = found.hits[0]
+            assert entry.agent == "codex" && entry.title == "Review authentication"
+            let messages: Vec<u64> = [42]
+            assert session_preview(sessions, entry, mut messages).contains("clock skew")
+            assert messages.is_empty()
+        }
+        let page = rank(sessions, opts, "agent:opencode", now, 1, 1)?
+        assert page.total == 2 && page.hits.len() == 1 && page.hits[0].id == "ses_b"
+        assert rank(sessions, opts, "title:navbar", now, 0, 10)?.hits.is_empty()
+        assert rank(sessions, opts, "content:navbar", now, 0, 10)?.total == 1
+        assert rank(sessions, opts, "agent:unknown dir:project navbar", now, 0, 10)?.total == 0
+        assert (try rank(sessions, opts, "agent:unknown \"alpha beta gamma\"~256", now, 0, 1)) is .Err(.Limit)
+        assert (try rank(sessions, opts, std.text.repeat("x", 65537), now, 0, 1)) is .Err(.Limit)
+    }
+}
+
+test "agent tabs preserve quoted, escaped and unfinished search text" {
+    let state = Picker { query: "", hits: [], tabs: [
+        AgentTab { name: "All", badge: "All" }, AgentTab { name: "claude", badge: "claude" },
+        AgentTab { name: "codex", badge: "codex" }] }
+    for phrase in ["\"review agent:codex\"", "title:'review agent:codex'", "\"a \\\"test\\\" agent:codex\"",
+                   "don't forget", "review\\ agent:codex", "\"review agent:co"] {
+        state.query = "dir:\"web  client\" $phrase"
+        state.cursor = state.query.len
+        assert suggestion(state) == ""
+        assert edit(mut state, terminal.KEY_TAB, 0)
+        let filters = parse_filters(state.query)
+        assert filters.agents == ["claude"] && filters.dirs == ["web  client"]
+        assert filters.text.trim() == phrase
+        choose_agent(mut state, "All")
+        let cleared = parse_filters(state.query)
+        assert cleared.agents.is_empty() && cleared.text.trim() == phrase
+    }
+}
+
+test "the header and Tab agree on a single valid agent, even without results" {
+    let state = Picker { query: "", hits: [], initial: .Some("kimi"), tabs: [
+        AgentTab { name: "All", badge: "All", count: 15 },
+        AgentTab { name: "claude", badge: "claude", count: 8 },
+        AgentTab { name: "codex", badge: "codex", count: 7 }] }
+    let grid = terminal.new_grid(110, 10)
+    draw_header(mut grid, state, palette(true))
+    assert dialog_row(grid, 0).contains("0 shown / 0 indexed")
+    assert edit(mut state, terminal.KEY_TAB, 0)
+    assert state.query == "agent:claude"
+    for query in ["agent:codex,codex", "agent:bogus,Codex"] {
+        state.query = query.clone()
+        draw_header(mut grid, state, palette(true))
+        assert dialog_row(grid, 0).contains("0 shown / 7 indexed")
+        assert edit(mut state, terminal.KEY_TAB, 0)
+        assert state.query.is_empty()
+    }
+    state.query = "agent:codex,!claude"
+    draw_header(mut grid, state, palette(true))
+    assert dialog_row(grid, 0).contains("0 shown / 15 indexed")
+    assert edit(mut state, terminal.KEY_TAB, 0)
+    assert state.query == "agent:claude"
+}
+
+test "filter completion respects exclusion and calendar aliases" {
+    let state = Picker { query: "-agent:!cla", cursor: 11, hits: [] }
+    assert suggestion(state) == "ude"
+    state.query = "date:yes"
+    state.cursor = 8
+    assert suggestion(state) == "terday"
+    state.cursor = 7
+    assert suggestion(state) == ""
+    state.query = "猫 -agent:!CO"
+    state.cursor = state.query.len()
+    assert suggestion(state) == ""
+    assert edit(mut state, terminal.KEY_TAB, 0)
+    assert state.query == "猫 -agent:!codex" && state.cursor == state.query.len()
+}
+
+test "picker input distinguishes Ctrl+J from Enter and pasted newlines" {
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 80, 24)
+    for raw in ["\n", "\x1b[106;5u"] {
+        screen.keys_from_start()
+        let down = picker_event(mut screen, raw)
+        assert down is .Key { code, mods, .. } && code == 'j' && mods == terminal.MOD_CTRL
+    }
+    screen.keys_from_start()
+    let enter = picker_event(mut screen, b"\r")
+    assert enter is .Key { code, mods, .. } && code == terminal.KEY_ENTER && mods == 0
+    screen.keys_from_start()
+    assert picker_event(mut screen, b"\x1b[200~a\nb\x1b[201~") is .Paste
+}
+
+test "editing moves and deletes whole UTF-8 scalars" {
+    let s = Picker { query: "ab猫c", cursor: 6, hits: [] }
+    assert !edit(mut s, terminal.KEY_LEFT, 0)
+    assert s.cursor == 5
+    assert edit(mut s, terminal.KEY_BACKSPACE, 0)
+    assert s.cursor == 2 && s.query == "abc"
+    assert edit(mut s, terminal.KEY_DELETE, 0)
+    assert s.query == "ab"
+}
+
+test "Codex context is excluded from user turns" {
+    assert injected("<environment_context>secret</environment_context>")
+    assert injected("<external_tool>result</external_tool>")
+    assert !injected("<environment_context>this is a question")
+    assert trim_title("猫犬鳥", 2, false) == "猫犬..."
+}
+
+test "filter extraction preserves quotes for Tallyho phrase queries" {
+    let query = "dir:\"web client\" \"amber plume\" title:\"violet sky\""
+    let filters = parse_filters(query)
+    assert filters.dirs == ["web client"]
+    assert filters.text == "\"amber plume\" title:\"violet sky\""
+}
+
+test "Tallyho keeps repeated terms and applies recency once" {
+    let .Ok(q) = try text_query("amber amber", 42) else { assert false; return }
+    assert q.clauses.len() == 4
+    assert q.tantivy_norms && q.tantivy_stats
+    assert q.nodes[q.nodes.len() - 1].kind == "or"
+    assert q.decay.now == 42 && q.decay.half_life == 1209600000000000.0 && q.decay.amplitude == 1.5
+}
+
+test "Tallyho keeps raw fuzzy pieces and the exact group boost separate" {
+    let .Ok(q) = try text_query("amber -plume", 17) else { assert false; return }
+    assert q.clauses.len() == 4
+    assert q.clauses[2].kind == "raw_fuzzy_prefix"
+    assert q.clauses[3].kind == "raw_fuzzy_prefix"
+    assert q.clauses[3].text == "-plume"
+    let root = q.nodes[q.nodes.len() - 1]
+    assert root.kind == "or" && root.children.len() == 2
+    assert q.nodes[root.children[0]].boost == 5.0
+    assert q.nodes[root.children[1]].kind == "and"
+    assert q.decay.now == 17 && q.decay.half_life == 1209600000000000.0
+}
+
+test "Tallyho counts Unicode scalars and preserves punctuation in fuzzy prefixes" {
+    let .Ok(q) = try text_query("東京 東.駅 AM..BER", 17) else { assert false; return }
+    let root = q.nodes[q.nodes.len() - 1]
+    let fuzzy = q.nodes[root.children[1]]
+    assert fuzzy.children.len() == 2
+    let first = q.clauses[q.nodes[fuzzy.children[0]].clause]
+    let second = q.clauses[q.nodes[fuzzy.children[1]].clause]
+    assert first.kind == "raw_fuzzy_prefix" && first.text == "東.駅"
+    assert second.kind == "raw_fuzzy_prefix" && second.text == "am..ber"
+}
+
+test "Tallyho preserves the conjunction while typing a phrase" {
+    let .Ok(q) = try exact_query("(amber AND 'plume violet") else { assert false; return }
+    assert q.clauses.len() == 2 && q.clauses[1].text == "plume violet"
+    assert q.nodes[q.nodes.len() - 1].kind == "and"
+}
+
+test "Tallyho distinguishes unary NOT and a signed AND operand" {
+    let .Ok(word) = try exact_query("amber AND NOT plume") else { assert false; return }
+    let .Ok(sign) = try exact_query("amber AND -plume") else { assert false; return }
+    assert word.clauses[1].kind == "none"
+    assert sign.clauses[1].text == "plume"
+    assert (try exact_query("((((((((((((((((((((((((((((((((amber")) is .Err(.Limit)
+}
+
+test "Tallyho uses Tantivy slop only for phrases with a nonzero allowance" {
+    let .Ok(q) = try exact_query("title:\"plume amber\"~2 \"amber plume\"") else { assert false; return }
+    assert q.clauses[0].kind == "phrase" && q.clauses[0].tantivy_slop
+    assert q.clauses[0].slop == 2 && !q.clauses[1].tantivy_slop
+}
+
+test "relative date filters compare exact nanoseconds across the full timestamp range" {
+    let now = 1784111000000000000i64
+    let edge = now - 604800000000000
+    let .Some(recent) = relative_date("<7d", false, now) else { assert false; return }
+    let .Some(older) = relative_date(">1w", false, now) else { assert false; return }
+    let .Some(previous) = relative_date("week", true, now) else { assert false; return }
+    assert recent.low == edge && recent.high == std.i64.MAX && recent.exclude == .Some(false)
+    assert older.low == edge && older.high == std.i64.MAX && older.exclude == .Some(true)
+    assert std.json.encode(older) == std.json.encode(previous)
+    let .Some(future) = relative_date("<0m", false, now) else { assert false; return }
+    assert future.low == now && future.high == std.i64.MAX
+    let .Some(minute) = relative_date(">1m", false, std.i64.MAX) else { assert false; return }
+    assert minute.low == std.i64.MAX - 60000000000 && minute.exclude == .Some(true)
+    let .Some(all) = relative_date("<18446744073709551615y", false, std.i64.MAX) else { assert false; return }
+    assert all.low == std.i64.MIN && all.high == std.i64.MAX && all.exclude == .Some(false)
+}
+
+test "code ranking only applies to plain, bounded lookups" {
+    assert query_codes("fix OPS-7124 ops-7124 PAY99") == ["ops-7124", "pay99"]
+    assert query_codes("fix task_901") == ["task_901"]
+    for text in ["", "fix fix", "123", "v2", "x1a y2a z3a w4a v5a", "foo 123", "title:OPS42",
+                 "OPS42 -foo", "OPS42 AND fix", "OPS42 OR bar", "OPS42 NOT foo", "\"OPS42\"",
+                 "OPS42^2", "(OPS42)", "OPS42*", "OPS42 +foo", "OPS42 /test/", "é2é"] {
+        assert query_codes(text).is_empty()
+    }
+    assert query_codes(std.text.repeat("x1", 33)).is_empty()
+    assert literal_code("OPS-42", "ops-42")
+    assert literal_code("xa1-a1-a1", "a1-a1")
+    assert literal_code("xOps-42 ops-420 [OPS-42]", "ops-42")
+    assert !literal_code("éops-42 ops-42β", "ops-42")
+    assert literal_code("«OPS-42»", "ops-42")
+    assert literal_code("—ops-42—", "ops-42")
+    assert !literal_code("中OPS-42 OPS-42٢", "ops-42")
+    assert literal_code("retry (Ops-42).", "ops-42")
+    assert !literal_code("xops-42 OPS 42 ops-420", "ops-42")
+}
+
+test "code evidence preserves membership and ranks all filtered hits before slicing" {
+    provide { std.sys.Clock.Live } {
+        let now = 1784111000000000000i64
+        let old = now - 9000000000000000
+        let batch = tallyho.Batch {}
+        example(mut batch, "codex", "old", old, "/repo/api", "Investigation",
+            "${std.text.repeat("archive ", 200)}OPS-7124 NET3020 PAY4826")
+        example(mut batch, "codex", "split", now, "/repo/ui", "OPS 7124", "OPS_7124 NET3021 PAY4827")
+        example(mut batch, "claude", "prefix", now, "/repo/ui", "NET302Obsolete", "PAY4826Extra OPS7124")
+        example(mut batch, "claude", "other", now, "/repo/ui", "Fix restart", std.text.repeat("fix restart ", 20))
+        example(mut batch, "codex", "typo", now, "/repo/ui", "PAY4287", "NET3029")
+        let visible = Set.new<str>()
+        let _ = visible.insert("")
+        let sessions = Sessions { index: tallyho.in_memory(batch)?, visible, restricted: false, location: "memory", disk: 0 }
+        defer close_sessions(move sessions)
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--demo"]) else { assert false; return }
+        for text in ["ops-7124", "NET302O", "pay4826", "pay4286", "PAY4826 fix restart", "OPS-7124 fix fix",
+                     "PAY4826 PAY4826", "OPS-7124 NET3020"] {
+            let q = text_query(text, now)?
+            let baseline = tallyho.search(sessions.index, q)?
+            let full = rank(sessions, opts, text, now, 0, std.u64.MAX)?
+            assert full.total == baseline.total && full.total >= 2
+            assert full.hits[0].id == "old"
+            for i in 0..full.total {
+                let item = full.hits[i]
+                assert baseline.hits.any { h => h.id == session_key(item.agent, item.id) }
+                let one = rank(sessions, opts, text, now, i, 1)?
+                assert one.total == full.total && one.hits.len() == 1 && one.hits[0].id == item.id
+            }
+            assert rank(sessions, opts, text, now, full.total, 1)?.hits.is_empty()
+            assert rank(sessions, opts, text, now, 0, 0)?.total == full.total
+        }
+        assert rank(sessions, opts, "dir:ui OPS-7124", now, 0, 1)?.hits[0].id == "split"
+        assert rank(sessions, opts, "agent:claude PAY4826", now, 0, 1)?.hits[0].id == "prefix"
+        assert rank(sessions, opts, "PAY4827 PAY4826", now, 0, 1)?.hits[0].id == "split"
+    }
+}
+
+test "page hydration validates reordered tags, required fields and agent keys" {
+    let names = agent_names()
+    let doc = Document { agent: "codex", id: "shared", stamp: 1, title: "A title longer than an inline string" }
+    let item = session_document("/example/path/to/a/transcript.jsonl", "", move doc)
+    let header = tallyho.Header { id: move item.id, tags: move item.tags, numbers: move item.numbers }
+    let agent = header.tags.remove(0)?
+    header.tags.push(move agent)
+    let entry = session_entry(header.clone(), names)?
+    assert entry.id == "shared" && entry.agent == "codex" && entry.marker.is_empty()
+    assert entry.title == "A title longer than an inline string" && entry.path == "/example/path/to/a/transcript.jsonl"
+    for i in 0..header.tags.len() {
+        if header.tags[i].name == "dir_lower" { continue }
+        let broken = header.clone()
+        let _ = broken.tags.remove(i)?
+        assert (try session_entry(move broken, names)) is .Err(.Corrupt)
+    }
+    for i in 0..header.numbers.len() {
+        let missing = header.clone()
+        let _ = missing.numbers.remove(i)?
+        assert (try session_entry(move missing, names)) is .Err(.Corrupt)
+        let invalid = header.clone()
+        invalid.numbers[i].value = -1
+        if header.numbers[i].name == "stamp" {
+            assert session_entry(move invalid, names)?.stamp == -1
+        } else {
+            assert (try session_entry(move invalid, names)) is .Err(.Corrupt)
+        }
+        if header.numbers[i].name == "yolo" {
+            let flag = header.clone()
+            flag.numbers[i].value = 2
+            assert (try session_entry(move flag, names)) is .Err(.Corrupt)
+        }
+    }
+    header.id = "claude:shared"
+    assert (try session_entry(move header, names)) is .Err(.Corrupt)
+}

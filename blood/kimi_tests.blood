@@ -1,0 +1,83 @@
+namespace fr
+
+test "Kimi projects slash invocations and automatic activations without expanded templates" {
+    let doc = Document { agent: "kimi", stamp: 1 }
+    let wire = std.text.join([
+        r#"{"type":"context.append_message","message":{"role":"user","content":"template","origin":{"kind":"skill_activation","skillName":"review","skillArgs":"  src  ","trigger":"user-slash"}}}"#,
+        r#"{"type":"context.append_message","message":{"role":"user","content":"template","origin":{"kind":"plugin_command","pluginId":"github","commandName":"issue","commandArgs":" 42 ","trigger":"user-slash"}}}"#,
+        r#"{"type":"context.append_message","message":{"role":"user","content":"template","origin":{"kind":"skill_activation","skillName":"auto"}}}"#,
+        r#"{"type":"context.append_message","message":{"role":"assistant","content":"template","origin":{"kind":"plugin_command","pluginId":"local","commandName":"sync"}}}"#
+    ], "\n")
+    assert kimi_rows(mut doc, wire, "template")?
+    assert doc.title == "/review src"
+    assert doc.turns == 2
+    assert doc.body == "» /review src\n» /github:issue 42\n» Activated skill: auto\n  /local:sync\n"
+}
+
+test "Kimi rejects incomplete invocation metadata instead of indexing its content" {
+    for line in [
+        r#"{"type":"context.append_message","message":{"role":"user","content":"template","origin":{"kind":"skill_activation","trigger":"user-slash"}}}"#,
+        r#"{"type":"context.append_message","message":{"role":"user","content":"template","origin":{"kind":"plugin_command","pluginId":"p","trigger":"user-slash"}}}"#
+    ] {
+        let doc = Document { agent: "kimi", stamp: 1 }
+        assert (try kimi_rows(mut doc, line, "template")).is_err()
+        assert doc.body == ""
+    }
+}
+
+test "Kimi unwraps each shell input and only counts the user message once" {
+    let doc = Document { agent: "kimi", stamp: 1 }
+    let wire = std.text.join([
+        r#"{"type":"context.append_message","message":{"role":"user","content":"notice","origin":{"kind":"task","trigger":"user-slash"}}}"#,
+        r#"{"type":"context.append_message","message":{"role":"user","content":"hidden","origin":{"kind":"shell_command","phase":"output"}}}"#,
+        r#"{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"prefix<bash-input> echo &quot;&lt;ok&gt; &amp; done&quot; </bash-input>suffix"},"<bash-input>ls</bash-input>"],"origin":{"kind":"shell_command","phase":"input"}}}"#
+    ], "\n")
+    assert kimi_rows(mut doc, wire, "")?
+    assert doc.title == "echo \"<ok> & done\""
+    assert doc.turns == 1
+    assert doc.body == "» notice\n» echo \"<ok> & done\"\n» ls\n"
+}
+
+test "Kimi undo crosses shell input and stops at slash commands and compaction" {
+    let doc = Document { agent: "kimi", stamp: 1 }
+    let wire = std.text.join([
+        r#"{"type":"context.append_message","message":{"role":"user","content":"keep"}}"#,
+        r#"{"type":"context.append_message","message":{"role":"user","origin":{"kind":"skill_activation","skillName":"review","trigger":"user-slash"}}}"#,
+        r#"{"type":"context.append_message","message":{"role":"user","content":"ls","origin":{"kind":"shell_command","phase":"input"}}}"#,
+        r#"{"type":"context.undo","count":1}"#,
+        r#"{"type":"context.append_message","message":{"role":"user","content":"summary","origin":{"kind":"compaction_summary"}}}"#,
+        r#"{"type":"context.undo","count":3}"#,
+        r#"{"type":"context.apply_compaction","summary":{"content":["a","b"]}}"#,
+        r#"{"type":"context.undo","count":3}"#
+    ], "\n")
+    assert kimi_rows(mut doc, wire, "stale")?
+    assert doc.turns == 1
+    assert doc.body == "» keep\n» summary\n» ab\n"
+}
+
+test "Kimi undo discards provisional messages before counting prompts" {
+    let doc = Document { agent: "kimi", stamp: 1 }
+    let wire = std.text.join([
+        r#"{"type":"context.append_message","message":{"role":"user","content":"prompt"}}"#,
+        r#"{"type":"context.append_loop_event","event":{"type":"step.begin","uuid":"s"}}"#,
+        r#"{"type":"context.append_loop_event","event":{"type":"tool.call","stepUuid":"s","toolCallId":"t"}}"#,
+        r#"{"type":"context.append_message","message":{"role":"user","content":"pending"}}"#,
+        r#"{"type":"context.undo","count":1}"#
+    ], "\n")
+    assert !kimi_rows(mut doc, wire, "stale")?
+    assert doc.body == ""
+}
+
+test "Kimi ignores output and automatic activations when recovering a user prompt" {
+    let output = r#"{"type":"context.append_message","message":{"role":"user","content":"ignored","origin":{"kind":"shell_command","phase":"output"}}}"#
+    let auto = r#"{"type":"context.append_message","message":{"role":"user","content":"ignored","origin":{"kind":"skill_activation","skillName":"build"}}}"#
+    let parts = r#"{"type":"context.append_message","message":{"role":"assistant","content":[{"type":"tool_result","text":"ignored"},{"type":"text","text":"visible"}]}}"#
+    let doc = Document { agent: "kimi", stamp: 1 }
+    assert kimi_rows(mut doc, "$output\n$auto\n$parts", "Recover this prompt")?
+    assert doc.title == "Recover this prompt" && doc.turns == 1
+    assert doc.body == "» Activated skill: build\n  visible\n» Recover this prompt\n"
+    let empty = Document { agent: "kimi", stamp: 1 }
+    assert (try kimi_rows(mut empty, output, "")) is .Err(.Mismatch)
+    let input = r#"{"type":"context.append_message","message":{"role":"user","origin":{"kind":"shell_command","phase":"input"}}}"#
+    assert (try kimi_rows(mut empty, input, "wrapper")) is .Err(.Mismatch)
+}

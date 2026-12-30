@@ -1,0 +1,495 @@
+namespace fr
+
+// Only the returned page owns display metadata. Previews use its pinned reader.
+struct Matches { hits: Vec<Entry>, total: u64 }
+
+priv fn add_leaf(mut q: tallyho.Query, move item: tallyho.Clause) -> u64 {
+    let n = q.nodes.len()
+    q.nodes.push(tallyho.Node { kind: "leaf", clause: q.clauses.len() })
+    q.clauses.push(move item)
+    n
+}
+
+// Keep the raw query for fuzzy matching. Only the boosted expression uses
+// this translation from Tantivy's occurrence rules to Tallyho syntax.
+priv struct Operand {
+    join: str
+    sign: str
+    value: str
+    negative_group: bool = false
+}
+
+priv fn exact_literal(text: str, mut at: u64, quote: u8) -> str {
+    let value = ""
+    if quote != 0 { at += 1 }
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == quote && quote != 0 { at += 1; break }
+        if quote == 0 && (c == ' ' || c == '(' || c == ')' || c == '^' || c == '"') { break }
+        if c == '\\' && at + 1 < text.len() { at += 1 }
+        let end = at + std.text.scalar_len(text.byte(at))
+        value.push(text[at..end])
+        at = end
+    }
+    // A punctuation-only operand cannot match, even in a conjunction.
+    for c: u32 in value.chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) { break }
+    } else { return "empty:*" }
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+priv fn exact_suffix(text: str, mut at: u64, phrase: bool) -> str {
+    let start = at
+    if phrase && at < text.len() && text.byte(at) == '*' {
+        at += 1
+    } else if phrase && at < text.len() && text.byte(at) == '~' {
+        at += 1
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+    }
+    if at < text.len() && text.byte(at) == '^' {
+        let boost = at
+        at += 1
+        if at == text.len() || text.byte(at) < '0' || text.byte(at) > '9' {
+            return text[start..boost].clone()
+        }
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+        if at < text.len() && text.byte(at) == '.' {
+            let dot = at
+            at += 1
+            while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+            if at == dot + 1 { return text[start..dot].clone() }
+        }
+    }
+    text[start..at].clone()
+}
+
+// Signs in an AND run apply to that run alone. At an explicit operator,
+// NOT introduces a negative-only subquery, which has no positive match.
+// At an implicit boundary it excludes an operand from the enclosing group.
+priv fn exact_group(parts: Vec<Operand>) -> Operand {
+    if parts.len() == 1 && parts[0].sign.is_empty() { return parts[0].clone() }
+    // Tantivy adds a match-all scorer only at a purely negative root.
+    // Preserve that root through redundant parentheses. Inside a larger
+    // expression a negative-only group has no positive scorer of its own.
+    let negative = !parts.is_empty()
+    let groups = 0u64
+    let has_subquery = false
+    for part in parts {
+        if part.sign != "-" && part.sign != "NOT" && !part.negative_group { negative = false }
+        if part.join != "AND" { groups += 1 }
+        if !part.join.is_empty() || part.negative_group { has_subquery = true }
+    }
+    // A flat list of exclusions already gets its constant score in exact_query.
+    let out = if negative && groups > 1 && has_subquery { "*" } else { "" }
+    let i = 0u64
+    while i < parts.len() {
+        let end = i + 1
+        while end < parts.len() && parts[end].join == "AND" { end += 1 }
+        if !out.is_empty() { out.push(" ") }
+        let run = end > i + 1
+        // A negative-only AND run has no implicit match-all scorer when
+        // another alternative is present. A standalone root gets one below.
+        if run && (i != 0 || end != parts.len()) {
+            let excluded = for j in i..end {
+                if parts[j].sign != "-" { break false }
+            } else { true }
+            if excluded { out.push("empty:*"); i = end; continue }
+        }
+        if run { out.push("(") }
+        for j in i..end {
+            if j != i { out.push(" AND ") }
+            let part = parts[j]
+            let explicit = run || part.join == "OR" || (end < parts.len() && parts[end].join == "OR")
+            if (part.sign == "NOT" && explicit) || (part.sign == "-" && explicit && !run) {
+                out.push("empty:*")
+                continue
+            }
+            if part.sign == "NOT" || part.sign == "-" { out.push("-") }
+            if part.sign == "+" && !run { out.push("+") }
+            if part.negative_group { out.push("empty:*") } else { out.push(part.value) }
+        }
+        if run { out.push(")") }
+        i = end
+    }
+    Operand { join: "", sign: "", value: move out, negative_group: negative }
+}
+
+// A leading slash opens a regex in Tantivy. Rust leaves regex search
+// disabled; keep the original spelling for fuzzy and directory matching.
+priv fn skip_pattern(text: str, mut at: u64) {
+    at += 1
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c == '/' { break }
+        if c == '\\' && at < text.len() { at += 1 }
+    }
+}
+
+priv fn exact_syntax(text: str, mut at: u64, depth: u64) -> Operand fails { tallyho.Error } {
+    if depth > 32 { fail .Limit }
+    let parts: Vec<Operand> = []
+    let join = ""
+    let sign = ""
+    let field = ""
+    let break_run = false
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == ' ' { at += 1; continue }
+        if b == ')' {
+            at += 1
+            if depth > 1 { break }
+            continue
+        }
+        if b == '+' || b == '-' {
+            sign = text[at..at + 1].clone()
+            at += 1
+            continue
+        }
+        if b == '^' { at += 1; continue }
+        if b == '/' {
+            skip_pattern(text, mut at)
+            if join != "AND" { break_run = true }
+            join = ""
+            sign = ""
+            field = ""
+            continue
+        }
+        let phrase = b == '"' || b == 39
+        let value = ""
+        let negative_group = false
+        if b == '(' {
+            at += 1
+            let inner = exact_syntax(text, mut at, depth + 1)?
+            if inner.value.is_empty() { continue }
+            negative_group = inner.negative_group
+            // In an implicit list a group containing just one exclusion
+            // acts like NOT. Explicit AND/OR keep it as a negative subquery.
+            if inner.sign == "NOT" {
+                if sign.is_empty() { sign = "NOT" }
+                else { value = "empty:*" }
+            }
+            if value.is_empty() { value = "(${inner.value})" }
+        } else if phrase {
+            value = exact_literal(text, mut at, b)
+        } else {
+            let end = at
+            while end < text.len() {
+                let c = text.byte(end)
+                if c == ' ' || c == '(' || c == ')' || c == '^' || c == '"' || c == '\\' || c == ':' { break }
+                end += 1
+            }
+            let word = text[at..end].clone()
+            if end < text.len() && text.byte(end) == ':' {
+                field = "$word:"
+                at = end + 1
+                continue
+            }
+            if field.is_empty() && (end == text.len() || text.byte(end) == ' ') {
+                // A second operator occupies the missing operand position.
+                if (word == "AND" || word == "OR") && join.is_empty() {
+                    join = word
+                    at = end
+                    continue
+                }
+                if word == "NOT" {
+                    sign = if sign == "NOT" || sign == "nested" { "nested" } else { "NOT" }
+                    at = end
+                    continue
+                }
+            }
+            if word == "*" && (end == text.len() || text.byte(end) != '\\') {
+                value = "*"
+                at = end
+            } else {
+                value = exact_literal(text, mut at, 0)
+            }
+        }
+        if sign == "nested" { sign = "NOT"; value = "empty:*" }
+        value.push(exact_suffix(text, mut at, phrase))
+        if field.is_empty() || ((field == "title:" || field == "content:") && value != "*") {
+            if parts.len() >= 256 { fail .Limit }
+            if !field.is_empty() && !value.starts_with("empty:") { value = "$field$value" }
+            // A disabled regex or unknown field still separates AND runs.
+            if break_run && join == "AND" { join = "" }
+            parts.push(Operand { join: join.clone(), sign: sign.clone(), value: move value, negative_group })
+            break_run = false
+        } else if join != "AND" { break_run = true }
+        join = ""
+        sign = ""
+        field = ""
+    }
+    if depth > 1 && parts.len() == 1 && (parts[0].sign == "NOT" || parts[0].sign == "-") {
+        return Operand { join: "", sign: "NOT", value: parts[0].value.clone() }
+    }
+    exact_group(parts)
+}
+
+priv fn exact_query(text: str) -> tallyho.Query fails { tallyho.Error } {
+    let at = 0u64
+    let syntax = exact_syntax(text, mut at, 1)?.value
+    if syntax.is_empty() { return tallyho.Query {} }
+    let parsed = tallyho.parse_lenient("($syntax)", tallyho.ParseOptions {})?
+    let q = parsed.query
+    if q.nodes.is_empty() { return tallyho.Query {} }
+    // Only the translator can emit this field. Use one match-none leaf
+    // without scanning all documents to evaluate a contradiction.
+    for clause in mut q.clauses {
+        if clause.kind == "phrase" && clause.slop > 0 { clause.tantivy_slop = true }
+        if clause.field == "empty" { clause = tallyho.Clause { kind: "none" } }
+    }
+    let root = q.nodes.len() - 1
+    // Tantivy adds an all-documents scorer to purely negative roots.
+    let negative = q.nodes[root].kind == "not"
+    if q.nodes[root].kind == "and" {
+        negative = true
+        for child in q.nodes[root].children {
+            if q.nodes[child].kind != "not" { negative = false; break }
+        }
+    }
+    if negative {
+        q.nodes.push(tallyho.Node { kind: "constant", children: [root], boost: 5.0 })
+    } else {
+        q.nodes[root].boost *= 5.0
+    }
+    q
+}
+
+priv fn text_query(text: str, now: i64) -> tallyho.Query fails { tallyho.Error } {
+    if text.is_empty() { return tallyho.Query { tie_break: "stamp" } }
+    if text.len() > 65536 { fail .Limit }
+    let q = exact_query(text)?
+    q.tie_break = "stamp"
+    q.tantivy_norms = true
+    q.tantivy_stats = true
+    let any: Vec<u64> = []
+    if !q.nodes.is_empty() { any.push(q.nodes.len() - 1) }
+    let all: Vec<u64> = []
+    let pieces = std.text.split_whitespace(text)
+    for word in pieces {
+        if std.text.char_count(word) < 3 { continue }
+        if q.clauses.len() == 256 { fail .Limit }
+        all.push(add_leaf(mut q, tallyho.Clause { kind: "raw_fuzzy_prefix", text: std.text.lower(word) }))
+    }
+    if !all.is_empty() {
+        any.push(q.nodes.len())
+        q.nodes.push(tallyho.Node { kind: "and", children: move all })
+    }
+    if pieces.len() == 1 && std.text.char_count(text) >= 3 {
+        any.push(add_leaf(mut q, tallyho.Clause { kind: "tag_contains", field: "dir_lower", text: std.text.lower(text) }))
+    }
+    if !any.is_empty() {
+        q.nodes.push(tallyho.Node { kind: "or", children: move any })
+    }
+    q.decay = tallyho.Decay { field: "stamp", now, half_life: 1209600000000000.0, amplitude: 1.5 }
+    q
+}
+
+fn rank(sessions: Sessions, opts: Options, query: str, now: i64, offset: u64, limit: u64,
+        picker: bool = false, initial: Option<str> = .None, stop: std.sync.WaitFlag = std.sync.WaitFlag.new())
+    -> Matches needs { std.sys.Clock } fails { tallyho.Error } {
+    let filters = parse_filters(query)
+    if filters.agents.is_empty() && initial is .Some(name) { filters.agents.push(name.clone()) }
+    if opts.agent.is_some() { filters.agents.clear() }
+    if opts.directory.is_some() && !picker { filters.dirs.clear() }
+    let q = text_query(filters.text, now)?
+    if !filters.text.is_empty() && q.clauses.is_empty() { return Matches { hits: [], total: 0 } }
+    q.offset = offset
+    q.limit = limit
+    let allowed = Set.new<str>()
+    let names = agent_names()
+    let single = ""
+    for agent in names {
+        if opts.agent is .Some(chosen) && agent != chosen { continue }
+        if !visible_agent(sessions, agent) || !accepts_agent(filters.agents, agent) { continue }
+        let _ = allowed.insert_str_view(agent)
+        single = agent.clone()
+    }
+    let restrict = sessions.restricted || opts.agent.is_some() || !filters.agents.is_empty()
+    if restrict && allowed.len() == 1 {
+        q.tags.push(tallyho.Field { name: "agent", value: single.clone() })
+    }
+    let directory = if picker && !filters.dirs.is_empty() { "" } else { std.text.lower(opts.directory.clone() ?? "") }
+    if allowed.len() == 0 {
+        // Keep Tallyho's query validation even when no agent can match.
+        q.allowed_ids = .Some([])
+    } else {
+        if restrict && allowed.len() > 1 {
+            let agents = tallyho.TagFilter { name: "agent" }
+            for agent in allowed.items_view() { agents.include.push(agent.clone()) }
+            q.tag_filters.push(move agents)
+        }
+        if !directory.is_empty() || !filters.dirs.is_empty() {
+            let dirs = tallyho.TagFilter { name: "dir_lower", substring: true }
+            if !directory.is_empty() { dirs.include.push(move directory) }
+            for item in filters.dirs {
+                if item.starts_with("!") { dirs.exclude.push(tail(item, 1)) }
+                else { dirs.include.push(item.clone()) }
+            }
+            apply_directories(sessions.index, mut q, move dirs, stop)?
+        }
+        if !filters.date.is_empty() { apply_date(sessions.index, mut q, filters.date, now, stop, sessions.utc, sessions.calendar)? }
+    }
+    let page = ranked_page(sessions.index, q, filters.text, picker, stop)?
+    let hits: Vec<Entry> = Vec.with_capacity(page.hits.len())
+    let headers = tallyho.hit_headers(sessions.index, page.hits)?
+    for h in move headers {
+        let entry = session_entry(move h, names) catch { _ => fail tallyho.Error.Corrupt }
+        if !allowed.contains(entry.agent) { fail .Corrupt }
+        hits.push(move entry)
+    }
+    Matches { hits: move hits, total: page.total }
+}
+
+priv fn code_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+// Keep query syntax and ordinary prose on the original collector. Only plain
+// words containing both letters and digits qualify; bound extra dictionary
+// walks and count each distinct code once, even in a repeated query.
+priv fn query_codes(text: str) -> Vec<str> {
+    for i in 0..text.len() {
+        if code_digit(text.byte(i)) { break }
+    } else { return [] }
+    let codes: Vec<str> = []
+    for word in std.text.split_whitespace(text) {
+        if word == "AND" || word == "OR" || word == "NOT" { return [] }
+        let letter = false
+        let digit = false
+        let separator = false
+        for i in 0..word.len() {
+            let b = word.byte(i)
+            if code_digit(b) { digit = true }
+            else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { letter = true }
+            else if (b == '-' || b == '_') && i > 0 && i + 1 < word.len() && !separator { separator = true }
+            else { return [] }
+        }
+        if !letter || !digit || word.len() < 3 || word.len() > 64 { continue }
+        let code = std.text.lower(word)
+        if codes.contains(code) { continue }
+        if codes.len() == 4 { return [] }
+        codes.push(move code)
+    }
+    move codes
+}
+
+// Tallyho phrases collapse punctuation: check the stored spelling only for
+// phrase hits, so "OPS 7124" cannot displace an actual "OPS-7124".
+priv fn literal_code(text: str, code: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(i) = (try std.text.find_fold_from(text, code, at)).ok() else { return false }
+        let end = i + code.len()
+        if (i == 0 || !std.text.is_alphanumeric(std.text.decode_char(text, std.text.char_start_before(text, i)).c)) &&
+           (end == text.len() || !std.text.is_alphanumeric(std.text.decode_char(text, end).c)) { return true }
+        // A rejected match may overlap the next one (xa1-a1-a1).
+        at = i + 1
+    }
+    false
+}
+
+priv fn code_band(mut q: tallyho.Query, mut bands: Vec<u64>, move clause: tallyho.Clause, boost: f64) {
+    let leaf = add_leaf(mut q, move clause)
+    bands.push(q.nodes.len())
+    q.nodes.push(tallyho.Node { kind: "constant", children: [leaf], boost })
+}
+
+priv fn code_variants(code: str) -> Vec<str> {
+    let variants: Vec<str> = []
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        let replacement = if c == 'o' { "0" } else if c == 'i' || c == 'l' { "1" } else { "" }
+        if !replacement.is_empty() && ((i > 0 && code_digit(code.byte(i - 1))) ||
+            (i + 1 < code.len() && code_digit(code.byte(i + 1)))) {
+            variants.push("${code[0..i]}$replacement${code[i + 1..code.len()]}")
+        }
+        if i > 0 && c != code.byte(i - 1) {
+            variants.push("${code[0..i - 1]}${code[i..i + 1]}${code[i - 1..i]}${code[i + 1..code.len()]}")
+        }
+    }
+    move variants
+}
+
+// One best signal per code. A full token within one edit beats a loose
+// prefix. Prefer likely transcription mistakes among competing edits.
+priv fn code_query(code: str, separated: bool, query: tallyho.Query) -> tallyho.Query {
+    let q = tallyho.Query { tags: query.tags.clone(), tag_filters: query.tag_filters.clone(),
+                            ranges: query.ranges.clone(), allowed_ids: query.allowed_ids.clone() }
+    let bands: Vec<u64> = []
+    code_band(mut q, mut bands, tallyho.Clause { kind: "raw_fuzzy", text: code.clone() }, 2.0)
+    if !separated {
+        code_band(mut q, mut bands, tallyho.Clause { kind: "raw_prefix", text: code.clone() }, 1.0)
+        let variants = code_variants(code)
+        if !variants.is_empty() {
+            for field in ["title", "content"] {
+                code_band(mut q, mut bands, tallyho.Clause {
+                    kind: "raw_term_set", field: field.clone(), terms: variants.clone()
+                }, 3.0)
+            }
+        }
+    }
+    code_band(mut q, mut bands, tallyho.Clause { kind: "phrase", text: code.clone() }, 4.0)
+    q.nodes.push(tallyho.Node { kind: "dismax", children: move bands })
+    move q
+}
+
+// A signalled flag only belongs to a superseded picker generation. The
+// caller discards the whole result (including any error) before display.
+priv fn base_page(index: tallyho.Index, query: tallyho.Query, picker: bool, stop: std.sync.WaitFlag)
+    -> tallyho.Page fails { tallyho.Error } {
+    if !picker { return tallyho.search(index, query)? }
+    let .Some(page) = tallyho.search_cancellable(index, query, stop)? else { fail .Limit }
+    move page
+}
+
+priv fn ranked_page(index: tallyho.Index, query: tallyho.Query, text: str, picker: bool, stop: std.sync.WaitFlag)
+    -> tallyho.Page fails { tallyho.Error } {
+    if stop.is_set() { fail .Limit }
+    let codes = query_codes(text)
+    if codes.is_empty() || query.limit == 0 { return base_page(index, query, picker, stop)? }
+    let evidence = Map.new<str, f64>()
+    for code in codes {
+        let separated = code.contains("-") || code.contains("_")
+        let candidates: Vec<str> = []
+        let _ = tallyho.visit_ranked_cancellable(index, code_query(code, separated, query), stop) { id, band =>
+            let value = band
+            if band == 4.0 {
+                // Verify punctuation in snapshot order so adjacent hits
+                // can share their compressed document block.
+                if separated {
+                    candidates.push(id.clone())
+                    value = 3.0
+                } else { value = 16.0 }
+            }
+            let previous = evidence.lookup(id) ?? 0.0
+            evidence.insert(id.clone(), previous + value)
+            true
+        } catch {
+            // Auxiliary clauses may hit a work limit independently. Discard
+            // all partial evidence and let the original query enforce its own.
+            tallyho.Error.Limit => return base_page(index, query, picker, stop)?,
+            e => fail e,
+        }
+        if stop.is_set() { fail .Limit }
+        let _ = tallyho.visit_documents(index, candidates) { doc =>
+            if stop.is_set() { return false }
+            for field in doc.text {
+                if literal_code(field.value, code) {
+                    // A literal (16) outranks all four weaker signals.
+                    let value = evidence.lookup(doc.id) ?? 0.0
+                    evidence.insert(doc.id.clone(), value + 13.0)
+                    break
+                }
+            }
+            true
+        }?
+        if stop.is_set() { fail .Limit }
+    }
+    // The original query alone decides membership. Keep its decayed score
+    // monotonic inside each band and let Tallyho break ties and page once.
+    let result = tallyho.search_custom_cancellable(index, query, stop) { id, score =>
+        .Some((evidence.lookup(id) ?? 0.0) + score / (1.0 + score))
+    }?
+    let .Some(page) = result else { fail .Limit }
+    move page
+}

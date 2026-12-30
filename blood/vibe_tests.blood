@@ -1,0 +1,233 @@
+namespace fr
+
+priv fn vibe_fixture(snapshot: str, journal: str, required: bool = false, chunks: Vec<str> = [])
+    -> Option<Document> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error } {
+    let temp = std.r#test.TempDir.with_prefix("fr-vibe") catch { _ => fail .Io }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path()
+    let files = VibeFiles {
+        generation: "g1", base: dir.clone(), manifest: "marker", runtime: "$dir/runtime",
+        projection: "$dir/projection", journal: "$dir/journal",
+    }
+    std.sys.write_text(files.runtime, "{}") catch { _ => fail .Io }
+    std.sys.write_text(files.projection, "{\"snapshot\":$snapshot}") catch { _ => fail .Io }
+    std.sys.write_text(files.journal, journal) catch { _ => fail .Io }
+    if !chunks.is_empty() {
+        let paths: Vec<str> = []
+        for i in 0..chunks.len() {
+            let path = "$dir/chunk-$i"
+            std.sys.write_text(path, chunks[i]) catch { _ => fail .Io }
+            paths.push(move path)
+        }
+        files.chunks = .Some(move paths)
+    }
+    let buffers = FileBuffers {}
+    let doc = Document { agent: "vibe", stamp: 7 }
+    if !vibe_snapshot(mut doc, dir, files, required, mut buffers)? { return .None }
+    .Some(move doc)
+}
+
+test "Vibe distinguishes missing projection files and chunks from malformed JSON" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-vibe-read")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let files = VibeFiles {
+            generation: "g1", base: dir.clone(), manifest: "marker", runtime: "$dir/runtime",
+            projection: "$dir/projection", journal: "$dir/journal",
+        }
+        let buffers = FileBuffers {}
+        let doc = Document { agent: "vibe", stamp: 7 }
+        std.sys.write_text(files.runtime, "{}")?
+        assert (try vibe_snapshot(mut doc, dir, files, false, mut buffers)) is .Err(.Io)
+        std.sys.write_text(files.projection, r#"{"snapshot":{}}"#)?
+        files.chunks = .Some(["$dir/chunk"])
+        assert (try vibe_snapshot(mut doc, dir, files, false, mut buffers)) is .Err(.Io)
+        std.sys.write_text("$dir/chunk", "[")?
+        assert (try vibe_snapshot(mut doc, dir, files, false, mut buffers)) is .Err(.Mismatch)
+    }
+}
+
+test "Vibe replays hidden and visible entries by ID before choosing a title" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let snapshot = r#"{"history":{"entries":[{"type":"tool_effect","id":"u","data":[{"text":"hidden"}]},{"type":"message","id":"draft","role":"user","content":[{"type":"text","text":"old"}]}]}}"#
+        let log = std.text.join([
+            r#"{"type":"projection_delta","payload":{"delta":[{"entry":{"content":[{"text":"first","type":"text"},{"type":"file","text":"hidden"},{"type":"text","text":"second"}],"role":"user","type":"message","id":"u"},"id":"u","op":"replace_entry"},{"op":"replace_entry","id":"draft","entry":{"id":"draft","type":"tool_effect","data":{"text":"hidden"}}}]}}"#,
+            r#"{"type":"projection_delta","payload":{"delta":[{"op":"append_entry","entry":{"type":"message","role":"assistant","content":[{"type":"text","text":"answer"}]}},{"op":"remove_entry","id":"draft"},{"op":"set_envelope","state":{"session":{"title":" ","createdAt":2000,"updatedAt":1000}}}]}}"#,
+            ""
+        ], "\r\n")
+        let .Some(doc) = vibe_fixture(snapshot, log, true)? else { fail bsqlite.Error.Mismatch }
+        assert doc.body == "» first\n» second\n  answer\n"
+        assert doc.title == "first"
+        assert doc.turns == 3
+        assert doc.messages.len() == 3
+        assert doc.stamp == 2000000000
+    }
+}
+
+test "Vibe preserves chunk order, escaped keys and the last value of duplicate fields" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let chunks: Vec<str> = [
+            r#"[{"type":"message","role":"user","origin":{"kind":"tool"},"content":[{"type":"text","text":"hidden"}]},{"type":"message","role":"user","content":["skip",{"type":"text","text":"  "},{"type":"text","text":"café"}]}]"#,
+            r#"[{"type":"tool_effect","id":"xyz"},{"type":"message","role":"assistant","content":[{"type":"text","text":"reply"}]}]"#
+        ]
+        let row = r#"{"payload":{"delta":[{"op":"remove_entry","op":"append_entry","entry":{"type":"tool_effect","ty\u0070e":"message","role":false,"role":"assistant","content":[{"type":"text","text":"old","\u0074ext":"last"}]}}]},"type":"projection_delta"}"#
+        let .Some(doc) = vibe_fixture(r#"{"session":{"title":" Group "}}"#, "$row\n", true, chunks)? else { fail bsqlite.Error.Mismatch }
+        assert doc.body == "» café\n  reply\n  last\n"
+        assert doc.title == "Group"
+    }
+}
+
+test "Vibe rejects malformed surviving entries but accepts a repaired history" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let bad = r#"{"history":{"entries":[{"type":"tool_effect","role":null,"id":"a"},{"type":"message","role":"user","content":[{"type":"text","text":false}],"id":"b"}]}}"#
+        assert (try vibe_fixture(bad, "")) is .Err(.Mismatch)
+        let repair = r#"{"type":"projection_delta","payload":{"delta":[{"op":"remove_entry","id":"a"},{"op":"replace_entry","id":"b","entry":{"type":"message","role":"assistant","content":[{"type":"text","text":"repaired"}]}}]}}"#
+        let .Some(doc) = vibe_fixture(bad, "$repair\n")? else { fail bsqlite.Error.Mismatch }
+        assert doc.body == "  repaired\n"
+        let clear = r#"{"type":"projection_advanced","payload":{"snapshot":{"history":{"entries":[]}}}}"#
+        assert vibe_fixture(bad, "$repair\n$clear\n")?.is_none()
+    }
+}
+
+test "Vibe validates ignored tool payloads and distinguishes complete from partial records" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let snapshot = r#"{"history":{"entries":[{"type":"message","role":"user","content":[{"type":"text","text":"kept"}]}]}}"#
+        let item = r#"{"type":"projection_delta","payload":{"delta":[{"op":"append_entry","entry":{"id":"t","type":"tool_effect","data":[1,]}}]}}"#
+        let complete = item.replace("[1,]", "[1,2]")
+        for line in [item, "$complete extra", complete.replace("\"tool_effect\"", "null"),
+                     complete.replace("\"append_entry\"", "false"), complete.replace("\"projection_delta\"", "[]")] {
+            assert (try vibe_fixture(snapshot, "$line\n")) is .Err(.Mismatch)
+        }
+        let .Some(doc) = vibe_fixture(snapshot, "$complete\n{")? else { fail bsqlite.Error.Mismatch }
+        assert doc.body == "» kept\n"
+        assert (try vibe_fixture(snapshot, "$complete\n{", true)) is .Err(.Mismatch)
+    }
+}
+
+test "Vibe validates generation files and follows the last decoded field" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-vibe-files")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/id"
+        let base = "$dir/generations/g"
+        std.sys.Fs.make_dir_all(base)?
+        let path = "$base/manifest.json"
+        let buffers = FileBuffers {}
+        std.sys.write_text("$dir/CURRENT", r#"{"generation":"../bad","gener\u0061tion":"g","session_id":"id"}"#)?
+        let current = std.sys.Fs.lstat("$dir/CURRENT")?
+        assert (try vibe_files(dir, current, mut buffers)) is .Err(.Mismatch)
+        let manifest = r#"{"session_id":"id","runtime_state":{"path":"run"},"projection_state":{"path":"snap","chunks":["a","b"]},"recovery_journal_segment":{"path":"journal/one"}}"#
+        std.sys.write_text(path, manifest)?
+        let files = vibe_files(dir, current, mut buffers)?
+        assert files.manifest == signature(path)?
+        assert files.generation == "g" && files.journal == "$dir/journal/one"
+        assert files.projection == "$base/snap" && files.runtime == "$base/run"
+        let .Some(paths) = files.chunks else { fail bsqlite.Error.Mismatch }
+        assert paths.len() == 2 && paths[0] == "$dir/chunks/a.json" && paths[1] == "$dir/chunks/b.json"
+        std.sys.write_text(path, manifest.replace("\"b\"", "\"../b\""))?
+        assert (try vibe_files(dir, current, mut buffers)) is .Err(.Mismatch)
+        std.sys.write_text("$dir/CURRENT", "{}")?
+        assert (try vibe_files(dir, current, mut buffers)) is .Err(.Io)
+    }
+}
+
+test "Vibe validates the entire journal even after its last newline" {
+    let doc = Document { agent: "vibe", stamp: 7 }
+    let entries: Vec<VibeEntry> = []
+    let parsed = std.json.Doc.new()
+    assert (try vibe_journal(mut doc, mut entries, mut parsed, b" \t\r\n", true)) is .Err(.Mismatch)
+    assert (try vibe_journal(mut doc, mut entries, mut parsed, b"{}\n\xff", false)) is .Err(.Io)
+    assert (try vibe_journal(mut doc, mut entries, mut parsed, b"\xff\n", false)) is .Err(.Io)
+    for line in ["{\n", "{} extra\n", "{\"type\":\"runtime_event\",\"data\":[1,]}\n"] {
+        assert (try vibe_journal(mut doc, mut entries, mut parsed, line, true)) is .Err(.Mismatch)
+    }
+    vibe_journal(mut doc, mut entries, mut parsed, b"\n{\"type\":\"runtime_event\"} \r\n", true)?
+    // The cursor uses the same nesting limit as regular projection replay.
+    let depth = std.json.MAX_DEPTH - 1
+    let deep = "${std.text.repeat("[", depth)}0${std.text.repeat("]", depth)}"
+    let record = "{\"type\":\"runtime_event\",\"data\":$deep}\n"
+    vibe_journal(mut doc, mut entries, mut parsed, record, true)?
+    let over = record.replace(deep, "[$deep]")
+    assert (try vibe_journal(mut doc, mut entries, mut parsed, over, true)) is .Err(.Mismatch)
+    vibe_journal(mut doc, mut entries, mut parsed, b"{}\r\n{\"delta\"", false)?
+    assert entries.is_empty()
+}
+
+test "large Vibe tool appends preserve IDs and defer ambiguous rows to full replay" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let line = r#"{"type":"projection_delta","payload":{"delta":[{"entry":{"data":"PAD","id":"t","type":"tool_effect"},"op":"append_entry"}]}}"#
+        let row = line.replace("PAD", std.text.repeat("data", 1024))
+        assert tool_append(row) is .Some("t")
+        assert tool_append(row.replace("\"t\"", "\"t\",\"id\":\"u\"")).is_none()
+        assert tool_append(row.replace("\"t\"", "\"t\",\"role\":5")).is_none()
+        assert tool_append(row.replace("\"op\":", "\"op\":\"set_envelope\",\"op\":")).is_none()
+        assert tool_append(row.replace("\"entry\":", "\"entry\":null,\"entry\":")).is_none()
+        assert tool_append(row.replace("\"payload\":", "\"role\":null,\"payload\":")).is_none()
+        assert tool_append("$row trailing").is_none()
+        let snapshot = r#"{"history":{"entries":[]}}"#
+        let update = r#"{"type":"projection_delta","payload":{"delta":[{"op":"replace_entry","id":"t","entry":{"id":"t","type":"message","role":"assistant","content":[{"type":"text","text":"restored"}]}}]}}"#
+        let .Some(doc) = vibe_fixture(snapshot, "$row\n$update\n")? else { fail bsqlite.Error.Mismatch }
+        assert doc.body == "  restored\n"
+        let duplicate = row.replace(r#""id":"t""#, r#""id":"wrong","\u0069d":"t""#)
+        assert tool_append(duplicate).is_none()
+        let .Some(replayed) = vibe_fixture(snapshot, "$duplicate\n$update\n")? else { fail bsqlite.Error.Mismatch }
+        assert replayed.body == doc.body
+        // Event, payload, delta array, operation and entry use five levels.
+        let levels = std.json.MAX_DEPTH - 5
+        let extra = "${std.text.repeat("[", levels)}0${std.text.repeat("]", levels)}"
+        let at_limit = row.replace(r#""id":"t""#, "\"id\":\"t\",\"extra\":$extra")
+        assert tool_append(at_limit) is .Some("t")
+        let full = std.json.Doc.parse(at_limit)?
+        assert full.root().is_object()
+        let too_deep = at_limit.replace(extra, "[$extra]")
+        assert tool_append(too_deep).is_none()
+        assert (try vibe_fixture(snapshot, "$too_deep\n")) is .Err(.Mismatch)
+        let bad = row.replace("\"id\":\"t\"", "\"id\":\"t\",\"extra\":[1,]")
+        assert (try vibe_fixture(snapshot, "$bad\n")) is .Err(.Mismatch)
+    }
+}
+
+test "Vibe discards journal data after an interrupted replay in the same group" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-vibe-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let files = VibeFiles {
+            generation: "g1", base: dir.clone(), manifest: "marker", runtime: "$dir/runtime",
+            projection: "$dir/projection", journal: "$dir/journal",
+        }
+        std.sys.write_text(files.runtime, "{}")?
+        std.sys.write_text(files.projection, r#"{"snapshot":{"history":{"entries":[]}}}"#)?
+        let row = r#"{"type":"projection_delta","payload":{"delta":[{"op":"append_entry","entry":{"id":"a","type":"message","role":"user","content":[{"type":"text","text":"old"}]}}]}}"#
+        let buffers = FileBuffers {}
+        let failed = Document { agent: "vibe", stamp: 7 }
+        std.sys.write_text(files.journal, "$row\n{\"delta\":}\n")?
+        assert (try vibe_snapshot(mut failed, dir, files, true, mut buffers)) is .Err(.Mismatch)
+        std.sys.write_text(files.journal, "${row.replace("old", "new")}\n")?
+        let next = Document { agent: "vibe", stamp: 8 }
+        assert vibe_snapshot(mut next, dir, files, true, mut buffers)?
+        assert next.body == "» new\n" && next.stamp == 8
+    }
+}
+
+test "a small Vibe record cannot hide an oversized projection from the next session" {
+    let buffers = FileBuffers {}
+    let padding = std.text.repeat(" ", FILE_BUFFER_LIMIT)
+    vibe_parse(mut buffers, "$padding{}")?
+    vibe_parse(mut buffers, "{}")?
+    assert buffers.large_json && buffers.input.is_empty() && oversized_buffers(buffers)
+
+    // Parsing can fail after the tape has grown. Apply the same eviction
+    // rule before the next file even in that case.
+    buffers = FileBuffers {}
+    assert !oversized_buffers(buffers)
+    assert (try vibe_parse(mut buffers, "$padding{")) is .Err(.Mismatch)
+    assert oversized_buffers(buffers)
+
+    buffers = FileBuffers {}
+    vibe_parse(mut buffers, "{}")?
+    assert buffers.json.root().is_object() && !oversized_buffers(buffers)
+    buffers.input.reserve(FILE_BUFFER_LIMIT + 1)
+    assert oversized_buffers(buffers)
+}

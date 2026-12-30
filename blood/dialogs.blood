@@ -1,0 +1,217 @@
+namespace fr
+
+@derive(Copy)
+priv enum DialogClick { Dismiss, Inside, Normal, Yolo }
+
+priv fn dialog_area(cols: u64, rows: u64, help: bool) -> Panel {
+    let w = std.num.min<u64>(cols, if help { 68 } else { 74 })
+    let h = std.num.min<u64>(rows, if help { 24 } else { 10 })
+    Panel { x: (cols - w) / 2, y: (rows - h) / 2, w, h }
+}
+
+priv struct DialogButton { area: Panel, label: str, hint: str }
+priv struct PromptLayout { body: Panel, normal: DialogButton, yolo: DialogButton }
+
+priv fn prompt_layout(area: Panel) -> PromptLayout {
+    let dx = if area.w >= 30 { 3u64 } else if area.w >= 10 { 2u64 } else { 1u64 }
+    let dy = if area.h >= 10 { 2u64 } else { 1u64 }
+    let body = Panel { x: area.x + dx, y: area.y + dy, w: area.w - 2 * dx, h: std.num.min<u64>(6, area.h - 2 * dy) }
+    let wide = body.w >= 27
+    let tiny = body.w < 19
+    let no = if wide { "   No " } else if tiny { " No" } else { " No " }
+    let n = if wide { "(n)   " } else if tiny { " " } else { "(n) " }
+    let yes = if wide { "  Yolo " } else if tiny { " Yolo" } else { " Yolo " }
+    let y = if wide { "(y)  " } else if tiny { " " } else { "(y) " }
+    let left = no.len() + n.len()
+    let right = yes.len() + y.len()
+    let gap = if wide { 3u64 } else { 1u64 }
+    let start = body.x + (body.w - std.num.min(body.w, left + gap + right)) / 2
+    let second = std.num.min(start + left + gap, body.x + body.w)
+    let row = body.y + body.h - 1
+    let a = Panel { x: start, y: row, w: std.num.min(left, body.w), h: 1 }
+    let b = Panel { x: second, y: row, w: std.num.min(right, body.x + body.w - second), h: 1 }
+    PromptLayout {
+        body,
+        normal: DialogButton { area: a, label: no, hint: n },
+        yolo: DialogButton { area: b, label: yes, hint: y },
+    }
+}
+
+priv fn dialog_click(cols: u64, rows: u64, x: u64, y: u64) -> DialogClick {
+    let area = dialog_area(cols, rows, false)
+    if !contains_cell(area, x, y) { return .Dismiss }
+    if area.w < 3 || area.h < 3 { return .Inside }
+    let layout = prompt_layout(area)
+    if contains_cell(layout.normal.area, x, y) { return .Normal }
+    if contains_cell(layout.yolo.area, x, y) { return .Yolo }
+    .Inside
+}
+
+priv fn dialog_pen(fg: terminal.Color, bold: bool = false, bg: terminal.Color = .Default) -> terminal.Style {
+    terminal.style_full(fg, bg, if bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE })
+}
+
+priv fn draw_help(mut grid: terminal.Grid, area: Panel, theme: Palette) {
+    panel_border(mut grid, area, " Keyboard shortcuts ", theme.accent)
+    let lines: Vec<str> = [
+        "Search input",
+        "  Type                         Edit the search query",
+        "  ← / →, Ctrl+B / Ctrl+F      Move the cursor",
+        "  Home / End, Ctrl+A / Ctrl+E Move to the start / end",
+        "  Backspace / Delete, Ctrl+D  Delete a character",
+        "  Ctrl+W / Ctrl+U             Delete word / to start",
+        "  Tab / Shift+Tab             Complete / cycle agent",
+        "",
+        "Results",
+        "  ↑ / ↓, Ctrl+K / Ctrl+J      Move selection",
+        "  Page Up / Page Down         Move by 10 results",
+        "",
+        "Preview and actions",
+        "  Enter                        Resume session",
+        "  Ctrl+Y                      Copy resume command",
+        "  Ctrl+P                      Toggle preview",
+        "  Alt++ / Alt+-               Scroll preview",
+        "  Mouse wheel                 Scroll under pointer",
+        "  Click / double-click        Select / resume session",
+        "  Esc / Ctrl+C                Quit",
+        "",
+        "F1, Esc, or a click closes this help",
+    ]
+    for i in 0..std.num.min(lines.len(), area.h - 2) {
+        let pen = if i == 0 || i == 8 || i == 12 { dialog_pen(theme.accent, true) }
+            else if i == 21 { terminal.style_full(theme.muted, .Default, terminal.ATTR_ITALIC) }
+            else { terminal.default_style() }
+        line(mut grid, area.x + 1, area.y + 1 + i, area.w - 2, lines[i], pen)
+    }
+}
+
+priv fn draw_dialog_button(mut grid: terminal.Grid, button: DialogButton, state: Picker, yolo: bool, theme: Palette) {
+    let area = button.area
+    if area.w == 0 { return }
+    let chosen = state.approve == yolo
+    let hover = contains_cell(area, state.mouse_x, state.mouse_y)
+    let bg = if !chosen { theme.filter_selected_bg } else if yolo { theme.error } else { theme.accent }
+    let active = if yolo || state.light { preview_rgb(255, 255, 255) } else { theme.key_fg }
+    let fg = if chosen { active } else if hover { theme.foreground } else { theme.secondary }
+    line(mut grid, area.x, area.y, area.w, button.label, dialog_pen(fg, chosen || hover, bg))
+    let used = button.label.len()
+    if used < area.w {
+        let hint = dialog_pen(if chosen { active } else { theme.muted }, false, bg)
+        line(mut grid, area.x + used, area.y, area.w - used, button.hint, hint)
+    }
+}
+
+priv fn dialog_quote(arg: str) -> str {
+    // The Rust preview leaves ASCII alphanumerics and -_./:=+ unquoted.
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 && b != 46 && b != 47 && b != 58 && b != 61 && b != 43 {
+            let escaped = arg.replace("'", "'\\''")
+            return "'$escaped'"
+        }
+    }
+    arg.clone()
+}
+
+priv fn dialog_command(mut grid: terminal.Grid, body: Panel, row: u64, entry: Entry, approve: bool, theme: Palette) {
+    let args = command(entry.agent, entry.id, entry.directory, approve)
+    if args.is_empty() { return }
+    // Highlight the arguments between the shared prefix and suffix.
+    let first = 0u64
+    let end = 0u64
+    if approve {
+        let normal = command(entry.agent, entry.id, entry.directory, false)
+        let common = std.num.min(normal.len(), args.len())
+        while first < common && normal[first] == args[first] { first += 1 }
+        let suffix = 0u64
+        while first + suffix < common && normal[normal.len() - suffix - 1] == args[args.len() - suffix - 1] { suffix += 1 }
+        end = args.len() - suffix
+    }
+    let words: Vec<str> = []
+    let size = 2u64
+    for arg in args {
+        let word = display_text(dialog_quote(arg))
+        size += word.str_width() + 1
+        words.push(move word)
+    }
+    let bg = theme.filter_selected_bg
+    let muted = dialog_pen(theme.muted, false, bg)
+    let budget = if body.w > 1 { body.w - 1 } else { body.w }
+    let dots = size > budget && budget >= 3
+    let keep = if dots { budget - 3 } else { budget }
+    line(mut grid, body.x, row, body.w, std.text.repeat(" ", body.w), muted)
+    line(mut grid, body.x, row, keep, " \x24 ", muted)
+    let used = 3u64
+    for i in 0..words.len() {
+        if used >= keep { break }
+        let pen = if i >= first && i < end { dialog_pen(theme.error, true, bg) }
+            else if i == 0 { dialog_pen(theme.foreground, true, bg) }
+            else { dialog_pen(theme.secondary, false, bg) }
+        line(mut grid, body.x + used, row, keep - used, words[i], pen)
+        used += words[i].str_width()
+        if used < keep && i + 1 < words.len() {
+            line(mut grid, body.x + used, row, 1, " ", dialog_pen(theme.secondary, false, bg))
+        }
+        used += 1
+    }
+    if dots { line(mut grid, body.x + keep, row, 3, "...", muted) }
+}
+
+priv fn dialog_frame(mut grid: terminal.Grid, area: Panel, state: Picker, theme: Palette) {
+    let color = if state.approve { theme.error } else { theme.accent }
+    let title = if state.copying { " Copy command " } else { " Resume session " }
+    panel_border(mut grid, area, "", color)
+    let width = area.w - 2
+    line(mut grid, area.x + 1, area.y, width, title, dialog_pen(color, true))
+    if state.approve && width > title.len() {
+        let x = area.x + 1 + title.len()
+        line(mut grid, x, area.y, width - title.len(), "· ", dialog_pen(theme.muted))
+        if width > title.len() + 2 {
+            line(mut grid, x + 2, area.y, width - title.len() - 2, "Yolo ", dialog_pen(color, true))
+        }
+    }
+    let hints: Vec<str> = [" ←/→ ", "switch · ", "Enter", " confirm · ", "Esc", " cancel "]
+    let length = std.text.join(hints, "").str_width()
+    let offset = (width - std.num.min(width, length)) / 2
+    for i in 0..hints.len() {
+        if offset >= width { break }
+        let fg = if i % 2 == 0 { theme.secondary } else { theme.muted }
+        line(mut grid, area.x + 1 + offset, area.y + area.h - 1, width - offset, hints[i], dialog_pen(fg))
+        offset += hints[i].str_width()
+    }
+}
+
+priv fn draw_dialog(mut grid: terminal.Grid, state: Picker) {
+    let area = dialog_area(grid.cols, grid.rows, state.help)
+    if area.w < 3 || area.h < 3 { return }
+    let theme = palette(state.light)
+    let blank = std.text.repeat(" ", area.w)
+    for i in 0..area.h { line(mut grid, area.x, area.y + i, area.w, blank, dialog_pen(.Default)) }
+    if state.help { draw_help(mut grid, area, theme); return }
+    dialog_frame(mut grid, area, state, theme)
+    let layout = prompt_layout(area)
+    let body = layout.body
+    if body.h >= 3 && state.selected < state.hits.len() {
+        let entry = state.hits[state.selected]
+        let badge = agent_badge(entry.agent)
+        let used = badge.str_width()
+        line(mut grid, body.x, body.y, body.w, badge, dialog_pen(badge_color(badge, state.light), true))
+        if body.w > used + 3 {
+            line(mut grid, body.x + used, body.y, 3, " · ", dialog_pen(theme.muted))
+            let width = body.w - used - 3
+            let title = if entry.title.is_empty() { entry.id.clone() } else { entry.title.clone() }
+            let text = fit_text(title, width)
+            line(mut grid, body.x + used + 3, body.y, width, text, dialog_pen(theme.foreground, true))
+        }
+        let row = if body.h == 3 { 1u64 } else if body.h < 6 { 2u64 } else { 3u64 }
+        dialog_command(mut grid, body, body.y + row, entry, state.approve, theme)
+    }
+    if body.h == 2 || body.h >= 4 {
+        let action = if state.copying { "Copy command" } else { "Resume" }
+        let prompt = "$action with auto-approve / skip-permissions flags?"
+        let row = if body.h == 2 { body.y } else { body.y + 1 }
+        line(mut grid, body.x, row, body.w, fit_text(prompt, body.w), dialog_pen(theme.secondary))
+    }
+    draw_dialog_button(mut grid, layout.normal, state, false, theme)
+    draw_dialog_button(mut grid, layout.yolo, state, true, theme)
+}

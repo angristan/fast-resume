@@ -1,0 +1,110 @@
+namespace fr
+
+// Apply explicit filters as the editor sees them. A filter and Ctrl-U may
+// arrive together, before the next search has even been scheduled.
+priv fn override_initial(mut s: Picker) {
+    if s.initial.is_some() && s.query.contains("agent:") && !parse_filters(s.query).agents.is_empty() {
+        s.initial = .None
+        s.ranked_query = .None
+    }
+}
+
+fn insert_text(mut s: Picker, text: str) {
+    let before = prefix(s.query, s.cursor)
+    let after = tail(s.query, s.cursor)
+    s.query = "$before$text$after"
+    s.cursor += text.len
+    override_initial(mut s)
+}
+
+priv fn completed_query(s: Picker) -> str {
+    if s.cursor != s.query.len { return "" }
+    let tokens = filter_tokens(s.query)
+    if tokens.is_empty() || !s.query.ends_with(tokens[tokens.len() - 1]) { return "" }
+    let token = tokens[tokens.len() - 1].clone()
+    if token.starts_with("-") { token = tail(token, 1) }
+    let date = token.starts_with("date:")
+    if !date && !token.starts_with("agent:") { return "" }
+    let values: Vec<str> = if date { ["today", "yesterday", "week", "month"] } else { agent_names() }
+    let stem = std.text.ascii_lower_str(tail(token, if date { 5 } else { 6 }))
+    if stem.starts_with("!") { stem = tail(stem, 1) }
+    if stem == "" { return "" }
+    for name in values {
+        if name.starts_with(stem) && name != stem {
+            return "${s.query[0..s.cursor - stem.len()]}$name"
+        }
+    }
+    ""
+}
+
+// Render only a suffix that can be appended as-is. On Tab the full
+// completion also restores the canonical spelling of mixed-case names.
+priv fn suggestion(s: Picker) -> str {
+    let full = completed_query(s)
+    if full.starts_with(s.query) { tail(full, s.cursor) } else { "" }
+}
+
+fn edit(mut s: Picker, code: u32, mods: u8) -> bool {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let left = if s.cursor == 0 { 0u64 } else { std.text.floor_char_boundary(s.query, s.cursor - 1) }
+    let right = s.cursor + std.text.decode_char_bounded(s.query, s.cursor, s.query.len).len
+    if code == terminal.KEY_HOME || (ctrl && code == 97) { s.cursor = 0; return false }
+    if code == terminal.KEY_END || (ctrl && code == 101) { s.cursor = s.query.len; return false }
+    if code == terminal.KEY_LEFT || (ctrl && code == 98) { s.cursor = left; return false }
+    if code == terminal.KEY_RIGHT || (ctrl && code == 102) { s.cursor = right; return false }
+    if code == terminal.KEY_DELETE || (ctrl && code == 100) {
+        if right == s.cursor { return false }
+        s.query = "${prefix(s.query, s.cursor)}${tail(s.query, right)}"
+        override_initial(mut s)
+    } else if code == terminal.KEY_BACKSPACE || (ctrl && (code == 117 || code == 119)) {
+        if s.cursor == 0 { return false }
+        let cut = left
+        if ctrl && code == 117 { cut = 0 }
+        if ctrl && code == 119 {
+            cut = s.cursor
+            let in_word = false
+            while cut > 0 {
+                let previous = s.query.floor_char_boundary(cut - 1)
+                let space = std.text.is_whitespace(std.text.decode_char(s.query, previous).c)
+                if space && in_word { break }
+                if !space { in_word = true }
+                cut = previous
+            }
+        }
+        s.query = "${prefix(s.query, cut)}${tail(s.query, s.cursor)}"
+        s.cursor = cut
+        override_initial(mut s)
+    } else if code == terminal.KEY_TAB {
+        let completion = if (mods & terminal.MOD_SHIFT) == 0 { completed_query(s) } else { "" }
+        if !completion.is_empty() {
+            s.query = move completion
+            s.cursor = s.query.len()
+            override_initial(mut s)
+            return true
+        }
+        if s.tabs.is_empty() { return false }
+        let current = active_tab(s) ?? 0
+        let count = s.tabs.len()
+        let step = if (mods & terminal.MOD_SHIFT) != 0 { count - 1 } else { 1u64 }
+        let name = s.tabs[(current + step) % count].name.clone()
+        choose_agent(mut s, name)
+    } else if (mods == 0 || mods == terminal.MOD_SHIFT) && code >= 32 && code != 127 &&
+        (code < 57344 || code > 63743) && code <= 1114111 {
+        insert_text(mut s, std.text.from_scalar(code))
+    } else { return false }
+    true
+}
+
+priv fn command_text(item: Summary) -> str {
+    let words: Vec<str> = []
+    for arg in item.resume_command {
+        let quoted = arg.replace("'", "'\\''")
+        words.push("'$quoted'")
+    }
+    let text = std.text.join(words, " ")
+    if item.directory != "" {
+        let cwd = item.directory.replace("'", "'\\''")
+        text = "cd -- '$cwd' && $text"
+    }
+    text
+}

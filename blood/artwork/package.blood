@@ -1,0 +1,5 @@
+Package {
+    name: "artwork"
+    entry: "artwork.main"
+    deps: [Dep { name: "image" }]
+}

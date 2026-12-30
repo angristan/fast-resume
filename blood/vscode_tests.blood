@@ -1,0 +1,44 @@
+namespace fr
+
+test "VS Code rewrites a response suffix and preserves siblings across streamed pushes" {
+    let log = std.text.join([
+        r#"{"kind":0,"v":{"requests":[{"message":{"text":"first"}},{"message":{"text":"second"}}]}}"#,
+        r#"{"kind":2,"k":["requests",1,"response"],"v":[{"value":"keep"},{"value":"old"}]}"#,
+        r#"{"kind":2,"k":["requests",1,"response"],"i":1,"v":[{"value":"new"},{"value":"discard"}]}"#,
+        r#"{"kind":2,"k":["requests",1,"response"],"i":2}"#,
+        r#"{"kind":2,"k":["requests",1,"response"],"v":[{"value":"end"}]}"#
+    ], "\n")
+    let state = vscode_log(log)?
+    assert state.encode() == r#"{"requests":[{"message":{"text":"first"}},{"message":{"text":"second"},"response":[{"value":"keep"},{"value":"new"},{"value":"end"}]}]}"#
+}
+
+test "VS Code replaces the snapshot, sets an existing request and deletes a property" {
+    let log = std.text.join([
+        r#"{"kind":0,"v":{"sessionId":"old"}}"#,
+        r#"{"kind":0,"v":{"customTitle":"old","requests":[{"response":[]}]}}"#,
+        r#"{"kind":1,"k":["requests",0],"v":{"message":{"text":"replacement"}}}"#,
+        r#"{"kind":3,"k":["customTitle"]}"#,
+        r#"{"kind":1,"k":["sessionId"],"v":"current"}"#,
+        r#"{"kind":2,"k":["requests",0,"response"],"v":[{"value":"reply"}]}"#,
+        r#"{"kind":2,"k":["requests","#,
+        "   "
+    ], "\r\n")
+    let state = vscode_log(log)?
+    assert state.encode() == r#"{"customTitle":null,"requests":[{"message":{"text":"replacement"},"response":[{"value":"reply"}]}],"sessionId":"current"}"#
+}
+
+test "VS Code rejects malformed mutations and torn rows before the end" {
+    let snapshot = r#"{"kind":0,"v":{"requests":[{"response":[]}]}}"#
+    assert (try vscode_log("{")).is_err()
+    assert (try vscode_log(r#"{"kind":0}"#)).is_err()
+    assert (try vscode_log("$snapshot\n{\n$snapshot")).is_err()
+    for row in [
+        r#"{"kind":2,"k":["requests",0,"response"],"i":0,"v":"invalid"}"#,
+        r#"{"kind":2,"k":["requests",1,"response"],"v":[]}"#,
+        r#"{"kind":2,"k":["requests",0],"v":[]}"#,
+        r#"{"kind":1,"v":"missing path"}"#,
+        r#"{"kind":4,"k":["requests"]}"#
+    ] {
+        assert (try vscode_log("$snapshot\n$row")).is_err()
+    }
+}

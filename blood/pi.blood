@@ -1,0 +1,257 @@
+namespace fr
+
+priv struct PiTranscript {
+    doc: Document
+    name: str = ""
+    header: Option<i64> = .None
+    activity: Option<i64> = .None
+    recognized: bool = false
+    unknown: bool = false
+    damaged: bool = false
+    torn: bool = false
+}
+
+priv fn pi_time(value: std.json.Cursor) -> Option<i64> {
+    if (try value.as_i64()).ok() is .Some(ms) && ms >= -9223372036854 && ms <= 9223372036854 {
+        return .Some(ms * 1000000)
+    }
+    if (try value.as_str()).ok() is .Some(text) && (try std.time.parse_rfc3339(text)).ok() is .Some(t) {
+        return .Some(t.ns)
+    }
+    .None
+}
+
+// The outer row and its nested message share timing and content fields.
+// Keep offsets until we know the role, regardless of key order.
+@derive(Copy)
+priv struct PiRange { start: u64, end: u64 }
+
+priv struct PiFields {
+    kind: str = ""
+    role: str = ""
+    content: Option<PiRange> = .None
+    timestamp: Option<i64> = .None
+    display: Option<bool> = .None
+}
+
+priv struct PiRow {
+    fields: PiFields
+    message: Option<PiFields> = .None
+}
+
+// Pull validates discarded values (especially nested tool details) once.
+// Do not materialize them or rescan them to find the next sibling.
+priv fn pi_fields(mut input: std.json.Pull, outer: bool) -> PiRow fails { std.json.Bad, bsqlite.Error } {
+    let result = PiFields {}
+    let message: Option<PiFields> = .None
+    input.enter_object()?
+    loop {
+        let .Some(key) = input.next_field_key()? else { break }
+        if std.json.key_eq(key, "type") {
+            if result.kind != "" { fail .Mismatch }
+            result.kind = input.read_str()?
+            if result.kind == "" { fail .Mismatch }
+        } else if std.json.key_eq(key, "role") {
+            if result.role != "" { fail .Mismatch }
+            result.role = input.read_str()?
+            if result.role == "" { fail .Mismatch }
+        } else if outer && std.json.key_eq(key, "message") {
+            if message.is_some() { fail .Mismatch }
+            if input.peek_kind()? is .Object {
+                let PiRow { fields, .. } = pi_fields(mut input, false)?
+                message = .Some(move fields)
+            } else {
+                input.skip_value()?
+                message = .Some(PiFields {})
+            }
+        } else if std.json.key_eq(key, "content") {
+            if result.content.is_some() { fail .Mismatch }
+            let start = input.offset()
+            input.skip_value()?
+            result.content = .Some(PiRange { start, end: input.offset() })
+        } else if std.json.key_eq(key, "timestamp") {
+            result.timestamp = pi_time(std.json.Cursor.new(input.read_raw()?))
+        } else if std.json.key_eq(key, "display") {
+            if result.display.is_some() { fail .Mismatch }
+            result.display = .Some(input.read_bool()?)
+        } else {
+            input.skip_value()?
+        }
+    }
+    PiRow { fields: move result, message: move message }
+}
+
+priv fn pi_block(mut doc: Document, value: std.json.Cursor, user: bool) fails { bsqlite.Error } {
+    let block = value
+    let kind = ""
+    let text = false
+    loop {
+        let .Some(field) = block.next_field() catch { _ => fail .Mismatch } else { break }
+        if field.key_eq("type") {
+            if kind != "" { fail .Mismatch }
+            kind = field.value.as_str() catch { _ => fail .Mismatch }
+            if kind == "" { fail .Mismatch }
+        } else if field.key_eq("text") {
+            if text { fail .Mismatch }
+            text = true
+        }
+    }
+    if kind == "text" && text {
+        pi_text(mut doc, value.field("text") catch { _ => fail .Mismatch }, user)?
+    }
+}
+
+priv fn pi_text(mut doc: Document, value: std.json.Cursor, user: bool) fails { bsqlite.Error } {
+    let kind = value.kind() catch { _ => fail .Mismatch }
+    if kind is .Null { return }
+    let text = value.as_str() catch { _ => fail .Mismatch }
+    if text == "" { return }
+    if user {
+        doc.has_user = true
+        if doc.title == "" { doc.title = short_title(text) }
+    }
+    append_message(mut doc, text, user)
+}
+
+// Each typed block is independently visible, but turns count user rows.
+priv fn pi_content(mut doc: Document, content: std.json.Cursor, user: bool) fails { bsqlite.Error } {
+    let kind = content.kind() catch { _ => fail .Mismatch }
+    if !(kind is .Array) {
+        pi_text(mut doc, content, user)?
+        return
+    }
+    let parts = content
+    loop {
+        let .Some(part) = parts.next_elem() catch { _ => fail .Mismatch } else { break }
+        let shape = part.kind() catch { _ => fail .Mismatch }
+        if shape is .Str { continue }
+        pi_block(mut doc, part, user)?
+    }
+}
+
+priv fn pi_message(mut state: PiTranscript, msg: PiFields, line: [u8], fallback: Option<i64>) fails { bsqlite.Error } {
+    if msg.role == "" { fail .Mismatch }
+    let user = msg.role == "user"
+    if user || msg.role == "assistant" {
+        if user { state.doc.turns += 1 }
+        let timestamp = if msg.timestamp.is_some() { msg.timestamp } else { fallback }
+        if timestamp is .Some(t) && t >= (state.activity ?? t) { state.activity = .Some(t) }
+    } else if msg.role == "custom" || msg.role == "hookMessage" {
+        if !(msg.display ?? false) { state.recognized = true; return }
+    } else {
+        if msg.role == "toolResult" || msg.role == "bashExecution" { state.recognized = true }
+        else { state.unknown = true }
+        return
+    }
+    let .Some(content) = msg.content else { fail .Mismatch }
+    pi_content(mut state.doc, std.json.Cursor.new(line[content.start..content.end]), user)?
+    state.recognized = true
+}
+
+priv fn pi_row(mut state: PiTranscript, line: [u8], fields: PiFields, message: Option<PiFields>)
+    fails { bsqlite.Error } {
+    let row = std.json.Cursor.new(line)
+    if fields.kind == "" { fail .Mismatch }
+    if fields.kind == "message" {
+        let .Some(msg) = message else { fail .Mismatch }
+        pi_message(mut state, msg, line, fields.timestamp)?
+    } else if fields.kind == "session" {
+        let id = row.str_or("id", "") catch { _ => fail .Mismatch }
+        let cwd = row.str_or("cwd", "") catch { _ => fail .Mismatch }
+        if state.doc.id == "" { state.doc.id = move id }
+        if state.doc.directory == "" { state.doc.directory = move cwd }
+        if state.header.is_none() { state.header = fields.timestamp }
+        if state.doc.id != "" { state.recognized = true }
+    } else if fields.kind == "session_info" {
+        let name = row.str_or("name", "") catch { _ => fail .Mismatch }
+        state.name = name.trim()
+    } else if fields.kind == "custom_message" {
+        if fields.display ?? false {
+            let .Some(content) = fields.content else { fail .Mismatch }
+            pi_content(mut state.doc, std.json.Cursor.new(line[content.start..content.end]), false)?
+        }
+        state.recognized = true
+    } else if fields.kind == "compaction" || fields.kind == "branch_summary" {
+        let summary = row.str_or("summary", "") catch { _ => fail .Mismatch }
+        if summary.trim_view() != "" { append_message(mut state.doc, summary, false) }
+    } else if fields.kind != "model_change" && fields.kind != "thinking_level_change" &&
+              fields.kind != "custom" && fields.kind != "label" {
+        state.unknown = true
+    }
+}
+
+// Validate the whole line before mutating the document. A type mismatch
+// can also raise json.Bad, so distinguish malformed syntax on the slow path.
+priv fn pi_line(mut state: PiTranscript, line: [u8]) fails { bsqlite.Error } {
+    let row = std.json.Cursor.new(line)
+    if row.at_end() { return }
+    let input = std.json.Pull.new(line)
+    let PiRow { fields, message } = pi_fields(mut input, true) catch {
+        std.json.Bad { .. } => {
+            if (try row.next_doc()).is_ok() && row.at_end() { fail .Mismatch }
+            std.bytes.validate_utf8(line) catch { _ => fail .Mismatch }
+            state.torn = true
+            state.damaged = true
+            return
+        },
+        e => fail e,
+    }
+    if !input.at_end() {
+        std.bytes.validate_utf8(line) catch { _ => fail .Mismatch }
+        state.torn = true
+        state.damaged = true
+        return
+    }
+    pi_row(mut state, line, fields, message)?
+    state.torn = false
+}
+
+priv fn pi_document(path: str, stamp: i64, mut buffer: std.bytes.Bytes) -> Option<Document> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail .Io }
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd) catch { _ => fail .Io }
+    if !(before.kind is .File) { fail .Io }
+    let state = PiTranscript { doc: Document { agent: "pi", stamp } }
+    let chunk = 262144u64
+    buffer.clear()
+    buffer.reserve(std.num.min<u64>(before.len, chunk))
+    let offset = 0u64
+    while offset < before.len {
+        // Resume searching at the old end even when one line spans many reads.
+        let scan = buffer.len()
+        let count = std.num.min<u64>(before.len - offset, chunk)
+        let n = std.sys.Fs.read_at(fd, offset, count, mut buffer) catch { _ => fail .Io }
+        if n == 0 { fail .Mismatch }
+        offset += n
+        let bytes = buffer.view_of()
+        let start = 0u64
+        loop {
+            let end = bytes.find_byte(scan, bytes.len(), '\n')
+            if end == bytes.len() { break }
+            pi_line(mut state, bytes[start..end])?
+            start = end + 1
+            scan = start
+        }
+        buffer.consume(start)
+    }
+    if !buffer.is_empty() { pi_line(mut state, buffer)? }
+    let after = std.sys.Fs.lstat(path) catch { _ => fail .Io }
+    if !same_regular(before, after) || before.len != after.len || before.modified.ns != after.modified.ns ||
+       before.changed.ns != after.changed.ns { fail .Mismatch }
+    if state.torn { fail .Mismatch }
+    if state.doc.body == "" {
+        if !state.recognized || state.unknown || state.damaged { fail .Mismatch }
+        return .None
+    }
+    let PiTranscript { doc, name, activity, header, .. } = move state
+    if doc.id == "" {
+        let file = leaf(path)
+        let stem = std.text.strip_suffix(file, ".jsonl") catch { _ => fail .Mismatch }
+        doc.id = if (try stem.rfind("_")).ok() is .Some(i) { tail(stem, i + 1) } else { move stem }
+        if doc.id == "" { fail .Mismatch }
+    }
+    doc.stamp = activity ?? header ?? stamp
+    if name != "" { doc.title = short_title(name) }
+    if doc.title == "" { doc.title = "(no messages)" }
+    .Some(move doc)
+}

@@ -1,0 +1,263 @@
+namespace fr
+
+// Reconcile stable marker slots before parsing changed transcripts.
+priv struct CodexScan {
+    seen: Vec<u64> = []
+    dirs: Vec<ScannedDir> = []
+    files: Vec<CodexEdit> = []
+}
+
+priv struct CodexChild {
+    entry: std.os.RawDirent
+    path: str
+}
+
+priv struct CodexEdit {
+    stat: std.sys.Stat
+    path: str
+    marker: str
+    indexed: bool
+}
+
+priv struct CodexChunk {
+    seen: Vec<u64>
+    files: Vec<CodexEdit> = []
+    children: Vec<CodexChild> = []
+}
+
+priv fn probe_codex(dir: std.os.DirFd, path: str, pending: FileMarks, title: str,
+                    buf: std.bytes.Bytes, entries: [std.os.RawDirent]) -> CodexChunk
+    needs { std.os.Libc } fails { bsqlite.Error } {
+    let chunk = CodexChunk { seen: Vec.with_capacity<u64>(entries.len) }
+    let file = Vec.with_capacity<u8>(path.len() + 256)
+    file.push_str(path)
+    file.push(47)
+    let marker = ""
+    let raw = std.sys.zero_stat()
+    for d in entries {
+        let name = buf.view_range(d.name_off, d.name_off + d.name_len)
+        std.bytes.validate_utf8(name) catch { _ => fail .Io }
+        file.truncate(path.len() + 1)
+        file.push_bytes(name)
+        dir.fstatat_in(buf, d.name_off, d.name_len, mut raw, std.os.AT_SYMLINK_NOFOLLOW) catch { e => fail .Io }
+        let st = std.sys.stat_meta(raw)
+        if st.kind is .Dir {
+            if file_slot(pending, file.view_of()).is_some() || (d.dtype != 0 && d.dtype != 4) { fail .Io }
+            if name.len == 9 && std.bytes.starts_with(name, "subagents") { continue }
+            chunk.children.push(CodexChild { entry: d, path: file.to_str() catch { _ => fail .Io } })
+            continue
+        }
+        if !(st.kind is .File) || (d.dtype != 0 && d.dtype != 8) { fail .Io }
+        if !std.bytes.ends_with(name, ".jsonl") || std.bytes.starts_with(name, "agent-") { continue }
+        std.text.clear(mut marker)
+        std.text.push_i64(mut marker, st.modified.ns)
+        marker.push(":")
+        std.text.push_u64(mut marker, st.len)
+        marker.push(":")
+        std.text.push_i64(mut marker, st.changed.ns)
+        marker.push(":")
+        marker.push(title)
+        marker.push(":")
+        let previous = file_slot(pending, file.view_of())
+        if previous is .Some(slot) {
+            chunk.seen.push(slot)
+            if same_mark(pending, slot, marker) { continue }
+        }
+        chunk.files.push(CodexEdit { stat: st, path: file.to_str() catch { _ => fail .Io },
+                                     marker: std.mem.take(mut marker), indexed: previous.is_some() })
+    }
+    move chunk
+}
+
+priv fn probe_chunk(dir: std.os.DirFd, path: str, pending: FileMarks, title: str,
+                    buf: std.bytes.Bytes, entries: Vec<std.os.RawDirent>, width: u64) -> Vec<CodexChunk>
+    needs { std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let n = entries.len()
+    let workers = if n < 512 { 1u64 } else { width }
+    if workers == 1 { return [probe_codex(dir, path, pending, title, buf, entries.view_of())?] }
+    let parts = std.tasks.run_workers(workers) { i =>
+        let span = entries.view_of()[n * i / workers..n * (i + 1) / workers]
+        try probe_codex(dir, path, pending, title, buf, span)
+    }
+    let out: Vec<CodexChunk> = []
+    for part in move parts {
+        let .Ok(chunk) = move part else { fail .Io }
+        out.push(move chunk)
+    }
+    move out
+}
+
+priv fn scan_children(dir: std.os.DirFd, buf: std.bytes.Bytes, children: Vec<CodexChild>, depth: u64,
+                      pending: FileMarks, title: str, first: u64, step: u64, width: u64, mut scan: CodexScan)
+    needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let at = first
+    while at < children.len() {
+        let d = children[at].entry
+        let child = dir.open_dir_at_nofollow_in(buf, d.name_off, d.name_len) catch { _ => fail .Io }
+        defer std.os.DirFd.close_quiet(move child)
+        scan_codex_dir(child, children[at].path, depth + 1, pending, title, width, mut scan)?
+        at += step
+    }
+}
+
+priv fn scan_branch(dir: std.os.DirFd, buf: std.bytes.Bytes, children: Vec<CodexChild>, depth: u64,
+                    pending: FileMarks, title: str, first: u64, step: u64) -> CodexScan
+    needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let scan = CodexScan {}
+    scan_children(dir, buf, children, depth, pending, title, first, step, 1, mut scan)?
+    move scan
+}
+
+priv fn scan_codex_dir(dir: std.os.DirFd, path: str, depth: u64, pending: FileMarks,
+                       title: str, width: u64, mut scan: CodexScan)
+    needs { std.os.Libc, std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let before = std.sys.stat_meta(dir.borrow().fstat() catch { e => fail .Io })
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let entries: Vec<std.os.RawDirent> = []
+    // Most date directories are small. Grow only when the current
+    // directory fills the first buffer, regardless of inventory size.
+    let cap = 8192u64
+    loop {
+        if !(cursor.read_chunk(dir, mut buf, cap) catch { e => fail .Io }) { break }
+        entries.clear()
+        loop {
+            let .Some(d) = cursor.next_in_chunk(buf) catch { e => fail .Io } else { break }
+            entries.push(d)
+            if cap == 8192 && d.name_off + d.name_len >= 6144 {
+                cap = if pending.spans.len() < 8192 { 131072 } else { 524288 }
+            }
+        }
+        let chunks = probe_chunk(dir, path, pending, title, buf, entries, width)?
+        let children: Vec<CodexChild> = []
+        for chunk in move chunks {
+            if scan.seen.len() + chunk.seen.len() > pending.spans.len() { fail .Io }
+            scan.seen.append_copy(chunk.seen)
+            for file in move chunk.files { scan.files.push(move file) }
+            for child in move chunk.children { children.push(move child) }
+        }
+        // Split a directory of months or days once, never recursively.
+        // Small histories and narrow branches keep using the same thread.
+        if children.is_empty() { continue }
+        if depth >= 64 { fail .ResourceLimit }
+        if width == 1 || children.len() < 4 || pending.spans.len() < 8192 {
+            scan_children(dir, buf, children, depth, pending, title, 0, 1, width, mut scan)?
+            continue
+        }
+        let workers = std.num.min(width, children.len())
+        let results = std.tasks.run_workers(workers) { i =>
+            try scan_branch(dir, buf, children, depth, pending, title, i, workers)
+        }
+        for result in move results {
+            let branch = match move result { .Ok(s) => move s, .Err(e) => fail e }
+            if scan.seen.len() + branch.seen.len() > pending.spans.len() { fail .Io }
+            scan.seen.append_copy(branch.seen)
+            for file in move branch.files { scan.files.push(move file) }
+            for subdir in move branch.dirs { scan.dirs.push(move subdir) }
+        }
+    }
+    check_directory(path, before, depth == 0)?
+    scan.dirs.push(ScannedDir { path: path.clone(), before, root: depth == 0 })
+}
+
+// Keep large transcripts serial. Small files can share up to four readers,
+// each holding at most one 256 KiB input plus its parser and output.
+priv fn queue_codex(mut edits: Vec<CodexEdit>, move edit: CodexEdit, titles: Map<str, str>,
+                    mut changes: Vec<Change>, mut incomplete: bool)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    if edit.stat.len > 262144 {
+        flush_codex(mut edits, titles, mut changes, mut incomplete)?
+        let name = leaf(edit.path)
+        record_transcript(mut changes, "codex", name, edit.stat, move edit.path, move edit.marker,
+                          edit.indexed, titles, Map.new(), "", "", mut incomplete)?
+        return
+    }
+    edits.push(move edit)
+    if edits.len() == 1024 { flush_codex(mut edits, titles, mut changes, mut incomplete)? }
+}
+
+priv struct ParsedEdits {
+    changes: Vec<Change> = []
+    incomplete: bool = false
+}
+
+priv fn parse_codex_range(files: [CodexEdit], titles: Map<str, str>) -> ParsedEdits
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let result = ParsedEdits {}
+    let project = Map.new<str, str>()
+    for file in files {
+        record_transcript(mut result.changes, "codex", leaf(file.path), file.stat, file.path.clone(), file.marker.clone(),
+                          file.indexed, titles, project, "", "", mut result.incomplete)?
+    }
+    move result
+}
+
+priv fn flush_codex(mut edits: Vec<CodexEdit>, titles: Map<str, str>, mut changes: Vec<Change>, mut incomplete: bool)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    if edits.is_empty() { return }
+    flush_codex_width(mut edits, titles, mut changes, mut incomplete, std.tasks.Tasks.width())?
+}
+
+priv fn flush_codex_width(mut edits: Vec<CodexEdit>, titles: Map<str, str>, mut changes: Vec<Change>,
+                          mut incomplete: bool, width: u64)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let n = edits.len()
+    if n == 0 { return }
+    let files = std.mem.take(mut edits)
+    let workers = std.num.min(4u64, width)
+    if n < 32 || workers < 2 {
+        let project = Map.new<str, str>()
+        for file in move files {
+            let name = leaf(file.path)
+            record_transcript(mut changes, "codex", name, file.stat, move file.path, move file.marker,
+                              file.indexed, titles, project, "", "", mut incomplete)?
+        }
+        return
+    }
+    // Join contiguous ranges in discovery order before checking directories
+    // and the title index. Any reader failure aborts the entire scan.
+    let parts = std.tasks.run_workers(workers) { i =>
+        try parse_codex_range(files.view_of()[n * i / workers..n * (i + 1) / workers], titles)
+    }
+    for part in move parts {
+        let result = match move part { .Ok(r) => move r, .Err(e) => fail e }
+        if result.incomplete { incomplete = true }
+        for change in move result.changes { changes.push(move change) }
+    }
+}
+
+// Directory metadata only detects races during enumeration. It never
+// substitutes for listing entries or checking a transcript's own marker.
+priv fn incremental_codex(root: str, pending: FileMarks, mut missing: Map<str, str>,
+                           mut changes: Vec<Change>, mut incomplete: bool)
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let titles = Map.new<str, str>()
+    let title = codex_titles(root, mut titles)?
+    let dir = std.os.DirFd.open_dir(root) catch { e => fail .Io }
+    defer std.os.DirFd.close_quiet(move dir)
+    let scan = CodexScan { seen: Vec.with_capacity(pending.spans.len()) }
+    let width = std.num.min(8u64, std.tasks.Tasks.width())
+    scan_codex_dir(dir, root, 0, pending, title, width, mut scan)?
+    let seen = Vec.filled(pending.spans.len(), false)
+    for slot in scan.seen {
+        if seen[slot] { fail .Io }
+        seen[slot] = true
+    }
+    let edits: Vec<CodexEdit> = []
+    for file in move scan.files {
+        queue_codex(mut edits, move file, titles, mut changes, mut incomplete)?
+    }
+    flush_codex(mut edits, titles, mut changes, mut incomplete)?
+    // A rename from an unvisited sibling into an already enumerated
+    // directory can otherwise hide a live transcript from both listings.
+    check_directories(scan.dirs)?
+    if signature("${parent_of(root)}/session_index.jsonl")? != title { fail .Io }
+    for i in 0..seen.len() {
+        if !seen[i] {
+            let span = pending.spans[i]
+            let path = std.bytes.to_str(pending.data[span.block].view_of()[span.start..span.marker]) catch { _ => fail .Corrupt }
+            missing.insert(move path, "")
+        }
+    }
+    changes.sort_by { a, b => a.path.cmp(b.path) }
+}

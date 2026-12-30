@@ -1,0 +1,133 @@
+namespace fr
+
+priv fn example_dialog() -> Picker {
+    let entry = Entry { agent: "antigravity", id: "conv-123", path: "", marker: "", directory: "/repo",
+        title: "Refactor authentication flow", stamp: 1, turns: 2, content_bytes: 0 }
+    Picker { query: "", hits: [entry], prompt: true }
+}
+
+priv fn dialog_row(grid: terminal.Grid, row: u64) -> str {
+    let text = ""
+    for x in 0..grid.cols { text.push(terminal.cell_text(grid, x, row)) }
+    text
+}
+
+test "help clears the centered overlay and lists all shortcut groups" {
+    let state = Picker { query: "", hits: [], help: true }
+    let grid = terminal.new_grid(80, 26)
+    line(mut grid, 0, 9, 80, std.text.repeat("x", 80), dialog_pen(.Default))
+    draw_dialog(mut grid, state)
+    assert dialog_row(grid, 1).contains(" Keyboard shortcuts ")
+    assert dialog_row(grid, 2).contains("Search input")
+    assert terminal.cell_style(grid, 9, 3) == terminal.default_style()
+    assert terminal.cell_text(grid, 5, 9) == "x"
+    assert terminal.cell_text(grid, 7, 9) == " "
+    assert dialog_row(grid, 10).contains("Results")
+    assert dialog_row(grid, 14).contains("Preview and actions")
+    assert dialog_row(grid, 23).contains("F1, Esc, or a click closes this help")
+    assert terminal.cell_style(grid, 7, 23).attr == terminal.ATTR_ITALIC
+    let small = terminal.new_grid(24, 10)
+    draw_dialog(mut small, state)
+    assert dialog_row(small, 1).contains("Search input")
+}
+
+test "dark filter tokens use the terminal's standard cyan, green and red" {
+    let grid = terminal.new_grid(40, 4)
+    paint_token(mut grid, "agent:codex", 4, 20, palette(false))
+    assert terminal.cell_style(grid, 4, 2) == bold(.Ansi { idx: 6 })
+    assert terminal.cell_style(grid, 10, 2).fg is .Ansi { idx: 2 }
+    paint_token(mut grid, "agent:co", 4, 20, palette(false))
+    assert terminal.cell_style(grid, 4, 2) == bold(.Ansi { idx: 1 })
+    assert terminal.cell_style(grid, 10, 2) == terminal.style_full(.Ansi { idx: 1 }, .Default, terminal.ATTR_STRIKE)
+}
+
+test "resume and copy show the session and shell-quoted command" {
+    let state = example_dialog()
+    let grid = terminal.new_grid(80, 24)
+    draw_dialog(mut grid, state)
+    assert dialog_row(grid, 7).contains(" Resume session ")
+    assert dialog_row(grid, 9).contains("agy · Refactor authentication flow")
+    assert dialog_row(grid, 10).contains("Resume with auto-approve / skip-permissions flags?")
+    assert dialog_row(grid, 12).contains("\x24 agy --conversation conv-123")
+    assert dialog_row(grid, 16).contains("←/→ switch · Enter confirm · Esc cancel")
+    assert terminal.cell_style(grid, 3, 7).fg == palette(false).accent
+    state.copying = true
+    state.hits[0].title = ""
+    state.hits[0].id = "a b'c"
+    draw_dialog(mut grid, state)
+    assert dialog_row(grid, 7).contains(" Copy command ")
+    assert dialog_row(grid, 9).contains("agy · a b'c")
+    assert dialog_row(grid, 10).contains("Copy command with auto-approve / skip-permissions flags?")
+    assert dialog_row(grid, 12).contains("agy --conversation 'a b'\\''c'")
+}
+
+test "hover brightens the label only and Yolo emphasizes the inserted flags" {
+    for light in [false, true] {
+        let state = example_dialog()
+        state.light = light
+        state.mouse_x = 42
+        state.mouse_y = 14
+        let theme = palette(light)
+        let grid = terminal.new_grid(80, 24)
+        draw_dialog(mut grid, state)
+        assert terminal.cell_style(grid, 29, 14).bg == theme.accent
+        assert terminal.cell_style(grid, 43, 14).fg == theme.foreground
+        assert terminal.cell_style(grid, 43, 14).attr == terminal.ATTR_BOLD
+        assert terminal.cell_style(grid, 48, 14).fg == theme.muted
+        state.approve = true
+        draw_dialog(mut grid, state)
+        assert dialog_row(grid, 7).contains("Resume session · Yolo")
+        assert terminal.cell_style(grid, 3, 7).fg == theme.error
+        assert dialog_row(grid, 12).contains("agy --dangerously-skip-permissions --conversation conv-123")
+        assert terminal.cell_style(grid, 13, 12).fg == theme.error
+        assert terminal.cell_style(grid, 13, 12).attr == terminal.ATTR_BOLD
+        assert terminal.cell_style(grid, 45, 12).fg == theme.secondary
+        assert terminal.cell_style(grid, 73, 12).bg == theme.filter_selected_bg
+        assert terminal.cell_style(grid, 43, 14).bg == theme.error
+    }
+}
+
+test "buttons stay centered and only their painted cells confirm" {
+    let state = example_dialog()
+    let grid = terminal.new_grid(24, 10)
+    draw_dialog(mut grid, state)
+    assert dialog_row(grid, 7).contains(" No (n)   Yolo (y) ")
+    assert dialog_row(grid, 5).contains("...")
+    for x in 0..24 {
+        let click = dialog_click(24, 10, x, 7)
+        if x >= 2 && x < 10 { assert click is .Normal }
+        else if x >= 11 && x < 21 { assert click is .Yolo }
+        else { assert click is .Inside }
+    }
+    assert dialog_click(80, 24, 2, 7) is .Dismiss
+    assert dialog_click(80, 24, 3, 7) is .Inside
+    assert dialog_click(80, 24, 76, 16) is .Inside
+    assert dialog_click(80, 24, 77, 16) is .Dismiss
+    assert dialog_click(80, 24, 26, 14) is .Normal
+    assert dialog_click(80, 24, 38, 14) is .Inside
+    assert dialog_click(80, 24, 52, 14) is .Yolo
+    assert dialog_click(80, 24, 52, 13) is .Inside
+    let short = terminal.new_grid(80, 6)
+    draw_dialog(mut short, state)
+    assert dialog_row(short, 4).contains("Yolo (y)")
+    let tiny = terminal.new_grid(14, 5)
+    draw_dialog(mut tiny, state)
+    assert dialog_row(tiny, 3).contains(" No   Yolo")
+    assert dialog_click(14, 5, 11, 3) is .Yolo
+}
+
+test "footer gives the pending action and failure reason enough space" {
+    let state = Picker { query: "", hits: [], notice: SEARCH_PENDING.clone() }
+    let theme = palette(false)
+    for width in [24u64, 40, 96, 140] {
+        let grid = terminal.new_grid(width, 10)
+        draw_footer(mut grid, state, theme)
+        let row = dialog_row(grid, 9)
+        assert row.starts_with("searching; press again")
+        assert row.contains("quit") == (width == 140)
+    }
+    state.problem = query_error(.Limit)
+    let grid = terminal.new_grid(96, 24)
+    draw_footer(mut grid, state, theme)
+    assert dialog_row(grid, 23).contains("Tallyho query limit")
+}

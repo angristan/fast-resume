@@ -1,0 +1,351 @@
+namespace fr
+
+// Store identifiers become path components only after this check.
+fn plain_name(name: str) -> bool {
+    name != "" && name != "." && name != ".." && !name.contains("/") && !name.contains("\\") && !name.contains("\x00")
+}
+
+fn children(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    if !exists(dir)? { return names }
+    let .Some(stat) = (try std.sys.Fs.lstat(dir)).ok() else { fail bsqlite.Error.Io }
+    if !(stat.kind is .Dir) { fail bsqlite.Error.Io }
+    let .Some(list) = (try std.sys.Fs.list_lossless(dir)).ok() else { fail bsqlite.Error.Io }
+    if !list.invalid.is_empty() { fail bsqlite.Error.Io }
+    for f in list.entries {
+        // A non-file at a known source path must reach signature(), which
+        // rejects it before opening it, rather than look like a deletion.
+        if suffix != "" && f.name.ends_with(suffix) {
+            names.push(f.name.clone())
+        } else if f.kind is .Dir {
+            if suffix == "" { names.push(f.name.clone()) }
+        } else if !(f.kind is .File) { fail bsqlite.Error.Io }
+    }
+    names.sort()
+    names
+}
+
+// A replacement during parsing must not give old JSON the new file's marker.
+priv fn legacy_json(path: str, before: str) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    if before == "-" { fail .Io }
+    let row = source_json(path)?
+    if signature(path)? != before { fail .Io }
+    row
+}
+
+// Each entry ends in .json:mtime:size. Older markers did not tag parts.
+// Compare names per message: different messages can both have text.json.
+priv fn legacy_inventory(marker: str) -> Set<str> fails { bsqlite.Error } {
+    let names = Set.new<str>()
+    let message = ""
+    let tagged = marker.starts_with("legacy-v2:")
+    let entries = marker.split("/")
+    for i in 1..entries.len() {
+        let entry = entries[i]
+        let .Some(end) = (try entry.rfind(".json:")).ok() else { fail .Mismatch }
+        let name = prefix(entry, end + 5)
+        if name.starts_with("msg_") {
+            message = move name
+            let _ = names.insert(message.clone())
+        } else {
+            if message == "" { fail .Mismatch }
+            if tagged {
+                if !name.starts_with("p:") { fail .Mismatch }
+                name = tail(name, 2)
+            }
+            let _ = names.insert("$message/$name")
+        }
+    }
+    names
+}
+
+priv fn legacy_session(mut changes: Vec<Change>, root: str, path: str, previous: Option<str>, rebuild: bool,
+                       inventories: Map<str, str>)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let session = signature(path)?
+    let row = legacy_json(path, session)?
+    let marker = "legacy-v2:$session"
+    let id = field(row, "id")
+    if !plain_name(id) { fail bsqlite.Error.Mismatch }
+    if field(row, "parentID") != "" {
+        changes.push(Change { path: path.clone(), marker: "", docs: [] })
+        return
+    }
+    let .Some(stat) = (try std.sys.Fs.stat(path)).ok() else { fail bsqlite.Error.Io }
+    let doc = Document { agent: "opencode", id: id.clone(), title: field(row, "title"),
+        directory: field(row, "directory"), stamp: stat.modified.ns }
+    if doc.title.trim() == "" { doc.title = "Untitled session" }
+    if row.get_view("time") is .Some(time) {
+        doc.stamp = event_time(time, "updated") ?? event_time(time, "created") ?? doc.stamp
+    }
+    let files: Vec<str> = []
+    let signatures: Vec<str> = []
+    let roles: Vec<bool> = []
+    let msgs = "$root/message/$id"
+    let count = 0i64
+    for file in children(msgs, ".json")? {
+        if !file.starts_with("msg_") { continue }
+        let message = "$msgs/$file"
+        let before = signature(message)?
+        let msg = legacy_json(message, before)?
+        let key = field(msg, "id")
+        if !plain_name(key) { fail bsqlite.Error.Mismatch }
+        let role = legacy_role(msg)?
+        if role != "user" && role != "assistant" { continue }
+        count += 1
+        marker.push("/$file:$before")
+        let dir = "$root/part/$key"
+        let parts = children(dir, ".json")?
+        if parts.is_empty() { fail .Mismatch }
+        for part in parts {
+            let part_path = "$dir/$part"
+            let token = signature(part_path)?
+            if token == "-" { fail .Io }
+            marker.push("/p:$part:$token")
+            files.push(move part_path)
+            signatures.push(move token)
+            roles.push(role == "user")
+        }
+    }
+    let inventory = inventories.lookup(id)
+    if inventory.is_none() { inventory = previous.clone() }
+    if inventory is .Some(old) {
+        if !rebuild && previous.is_some() && marker == old { return }
+        let current = legacy_inventory(marker)?
+        let prior = legacy_inventory(old)?
+        for name in prior.items_view() {
+            if !current.contains(name) { fail .Mismatch }
+        }
+        if old == "" && count == 0 { fail .Mismatch }
+    }
+    for i in 0..files.len() {
+        let part = legacy_json(files[i], signatures[i])?
+        add_text(mut doc, legacy_part(part)?, roles[i])
+    }
+    doc.turns = count
+    changes.push(Change { path: path.clone(), marker, docs: [doc] })
+}
+
+priv fn legacy_opencode(mut changes: Vec<Change>, root: str, mut pending: Map<str, str>,
+                   mut incomplete: bool, rebuild: bool, inventories: Map<str, str> = Map.new())
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let readable = false
+    let base = "$root/session"
+    let dirs = children(base, "")?
+    dirs.push(".")
+    for folder in dirs {
+        let dir = "$base/$folder"
+        for name in children(dir, ".json")? {
+            if !name.starts_with("ses_") { continue }
+            let path = "$dir/$name"
+            let previous = pending.remove(path)
+            if (try legacy_session(mut changes, root, path, previous, rebuild, inventories)).is_err() {
+                incomplete = true
+                continue
+            }
+            readable = true
+        }
+    }
+    if incomplete && (rebuild || !readable) { fail .Mismatch }
+}
+
+// Antigravity's steps carry length-delimited protobuf messages. Skip unknown
+// fixed-size fields and stop on invalid lengths before slicing the payload.
+@derive(Copy)
+struct WireField { number: u64, value: u64, start: u64, end: u64 }
+priv fn varint(data: [u8], mut at: u64) -> u64 fails { bsqlite.Error } {
+    let value = 0u64
+    for i in 0..10 {
+        if at >= data.len { fail bsqlite.Error.Mismatch }
+        let b = data[at].to_u64()
+        if i == 9 && b > 1 { fail bsqlite.Error.Mismatch }
+        at += 1
+        value |= (b & 127) << (7 * i)
+        if b < 128 { return value }
+    }
+    fail bsqlite.Error.Mismatch
+}
+
+priv fn wire(data: [u8], key: u64) -> WireField fails { bsqlite.Error } {
+    let at = 0u64
+    while at < data.len {
+        let tag = varint(data, mut at)?
+        let kind = tag & 7
+        let n = tag >> 3
+        if n == 0 { fail bsqlite.Error.Mismatch }
+        if kind == 0 {
+            let value = varint(data, mut at)?
+            if n == key { return WireField { number: n, value, start: at, end: at } }
+            continue
+        }
+        let len = if kind == 2 { varint(data, mut at)? } else if kind == 1 { 8u64 }
+            else if kind == 5 { 4u64 } else { fail bsqlite.Error.Mismatch }
+        if len > data.len - at { fail bsqlite.Error.Mismatch }
+        if n == key && kind == 2 { return WireField { number: n, value: 0, start: at, end: at + len } }
+        at += len
+    }
+    WireField { number: 0, value: 0, start: 0, end: 0 }
+}
+
+priv fn wire_text(data: [u8], key: u64) -> str fails { bsqlite.Error } {
+    let f = wire(data, key)?
+    let .Some(text) = (try std.text.from_utf8_slice(data[f.start..f.end])).ok() else { fail bsqlite.Error.Mismatch }
+    text
+}
+
+fn agy_input(text: str) -> str {
+    if (try text.find("<USER_REQUEST>")).ok() is .Some(i) &&
+        (try text.find_from("</USER_REQUEST>", i + 14)).ok() is .Some(end) {
+        return text[i + 14..end].trim()
+    }
+    let end = (try text.find("<ADDITIONAL_METADATA>")).ok() ?? text.len
+    let settings = (try text.find("<USER_SETTINGS_CHANGE>")).ok() ?? text.len
+    prefix(text, std.num.min<u64>(end, settings)).trim()
+}
+
+priv fn agy_time(details: [u8]) -> i64 fails { bsqlite.Error } {
+    let time = wire(details, 1)?
+    let ts = details[time.start..time.end]
+    let secs = wire(ts, 1)?.value
+    let ns = wire(ts, 2)?.value
+    if secs > 0 && secs < 9223372036 && ns < 1000000000 { return (secs * 1000000000 + ns).to_i64() }
+    0
+}
+
+fn agy_db(mut db: bsqlite.Database, path: str, stamp: i64) -> Vec<Document> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let meta = db.query("SELECT coalesce(cascade_id,'') FROM trajectory_meta LIMIT 1")?
+    let id = if meta.is_empty() { "" } else { col(meta, 0, 0)? }
+    if id == "" { id = prefix(leaf(path), leaf(path).len - 3) }
+    let doc = Document { agent: "antigravity", id, stamp }
+    let info = db.query("SELECT data FROM trajectory_metadata_blob WHERE id='main' LIMIT 1")?
+    if info.cell(0, 0) is .Some(cell) && cell.as_blob() is .Some(data) {
+        let field = wire(data, 1)?
+        let item = data[field.start..field.end]
+        let value = wire_text(item, 1)?
+        if value == "" { value = wire_text(item, 2)? }
+        if value == "" { value = wire_text(data, 7)? }
+        if value.starts_with("file://") { doc.directory = decode_path(tail(value, 7)) }
+        else if value.starts_with("/") { doc.directory = move value }
+    }
+    let metadata = if column_names(mut db, "steps")?.contains("metadata") { "metadata" } else { "NULL" }
+    let steps = db.query("SELECT step_type,status,step_payload,$metadata FROM steps ORDER BY idx")?
+    let latest = 0i64
+    for i in 0..steps.len() {
+        let .Some(cell) = steps.cell(i, 2) else { fail bsqlite.Error.Mismatch }
+        let .Some(data) = cell.as_blob() else {
+            // A damaged conversation must not look like an empty database
+            // and hand authority to the generated transcript.
+            let kind = number(steps, i, 0)?
+            if kind == 14 || kind == 15 {
+                let status = number(steps, i, 1)?
+                if status == 0 || status == 3 { fail .Mismatch }
+            }
+            continue
+        }
+        let kind = wire(data, 1)?.value
+        if kind == 0 { kind = number(steps, i, 0)?.to_u64() }
+        let status = wire(data, 4)?.value
+        if status == 0 { status = number(steps, i, 1)?.to_u64() }
+        if (status != 0 && status != 3) || (kind != 14 && kind != 15) { continue }
+        let user = kind == 14
+        let part = wire(data, if user { 19 } else { 20 })?
+        let body = data[part.start..part.end]
+        let text = wire_text(body, if user { 2 } else { 1 })?
+        if text == "" { text = wire_text(body, 8)? }
+        text = if user { agy_input(text) } else { text.trim() }
+        if text == "" { continue }
+        add_text(mut doc, text, user)
+        let meta = wire(data, 5)?
+        let activity = agy_time(data[meta.start..meta.end])?
+        if activity == 0 && steps.cell(i, 3) is .Some(v) && v.as_blob() is .Some(info) { activity = agy_time(info)? }
+        latest = std.num.max<i64>(latest, activity)
+    }
+    if latest != 0 { doc.stamp = latest }
+    if !doc.has_user { return [] }
+    [doc]
+}
+
+priv fn scan_agy(mut changes: Vec<Change>, root: str, mut pending: Map<str, str>,
+            mut incomplete: bool, rebuild: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let registry = "$root/history.jsonl"
+    let workspaces = Map.new<str, str>()
+    let marker = signature(registry)?
+    let recent = "$root/cache/last_conversations.json"
+    if signature(recent)? != "-" {
+        let .Object { keys, values } = source_json(recent)? else { fail bsqlite.Error.Mismatch }
+        for i in 0..keys.len() {
+            let value = values.get(i)
+            let id = value.as_str() ?? field(value, "conversationId")
+            if id == "" { id = field(value, "conversation_id") }
+            if id != "" { workspaces.insert(move id, keys.get(i).clone()) }
+        }
+    }
+    if marker != "-" {
+        let history = source_text(registry)?
+        for line in history.lines() {
+            if line.trim() == "" { continue }
+            let item = parse_row(line)?
+            if field(item, "workspace") != "" { workspaces.insert(field(item, "conversationId"), field(item, "workspace")) }
+        }
+    }
+    let readable = false
+    let dbs = Set.new<str>()
+    for file in children("$root/conversations", ".db")? {
+        let id = prefix(file, file.len - 3)
+        let path = "$root/conversations/$file"
+        let before = changes.len()
+        let cached = pending.contains(path)
+        if (try database_change(mut changes, "antigravity", path, workspaces.lookup(id) ?? "", mut pending)).is_err() {
+            // A failed database still owns this ID. Never trust its fallback.
+            let _ = dbs.insert(id.clone())
+            incomplete = true
+            continue
+        }
+        if changes.len() != before && changes[before].docs.is_empty() {
+            // Defer removal to the clean scan's stale-path pass. A malformed
+            // fallback must not erase the database's last good document.
+            let _ = changes.pop() catch { _ => fail .Mismatch }
+            if cached { pending.insert_str_view(path, "") }
+            continue
+        }
+        let _ = dbs.insert(id.clone())
+        readable = true
+    }
+    for id in children("$root/brain", "")? {
+        if dbs.contains(id) { continue }
+        let logs = "$root/brain/$id/.system_generated/logs"
+        let result = try agy_transcript(mut changes, logs, marker, workspaces.lookup(id) ?? "", mut pending)
+        match result {
+            .Ok(found) => { if found { readable = true } },
+            .Err(_) => { incomplete = true },
+        }
+    }
+    if incomplete && (rebuild || !readable) { fail .Mismatch }
+}
+
+priv fn agy_transcript(mut changes: Vec<Change>, logs: str, marker: str, workspace: str, mut pending: Map<str, str>)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path = "$logs/transcript.jsonl"
+    let full = "$logs/transcript_full.jsonl"
+    if signature(full)? != "-" {
+        let .Some(st) = (try std.sys.Fs.stat(full)).ok() else { fail bsqlite.Error.Io }
+        if st.len > 0 {
+            if signature(path)? == "-" { path = full.clone() }
+            else {
+                let .Some(other) = (try std.sys.Fs.stat(path)).ok() else { fail bsqlite.Error.Io }
+                if st.len >= other.len { path = full.clone() }
+            }
+        }
+    }
+    let before = signature(path)?
+    if before == "-" { return false }
+    let prev = pending.remove(path)
+    let token = "$marker/$before/$workspace"
+    if prev is .Some(old) && old == token { return true }
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { fail bsqlite.Error.Io }
+    let .Some(doc) = read_document("antigravity", path, "", st.modified.ns)? else { fail .Mismatch }
+    if signature(path)? != before { fail .Io }
+    doc.directory = workspace.clone()
+    changes.push(Change { path, marker: token, docs: [doc] })
+    true
+}

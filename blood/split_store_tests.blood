@@ -1,0 +1,84 @@
+namespace fr
+
+test "legacy OpenCode keeps a per-message inventory when upgrading older markers" {
+    let old = legacy_inventory("1:2/msg_a.json:2:3/text.json:3:4/msg_b.json:4:5/text.json:5:6")?
+    let current = legacy_inventory("legacy-v2:1:2/msg_a.json:2:3/p:text.json:3:4/msg_b.json:4:5/p:other.json:6:7")?
+    assert old.contains("msg_b.json/text.json") && !current.contains("msg_b.json/text.json")
+    assert current.contains("msg_a.json/text.json")
+}
+
+test "legacy OpenCode isolates a lost part or message tree until the session itself disappears" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-split")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "storage")?
+        let session = "$root/session/project/ses_a.json"
+        let peer = "$root/session/project/ses_b.json"
+        let parts = "$root/part/msg_one"
+        std.sys.Fs.make_dir_all("$root/session/project")?
+        std.sys.Fs.make_dir_all("$root/message/a")?
+        std.sys.Fs.make_dir_all(parts)?
+        std.sys.Fs.write_atomic(session, r#"{"id":"a","title":"Original"}"#)?
+        std.sys.Fs.write_atomic("$root/message/a/msg_one.json", r#"{"id":"msg_one","role":"user"}"#)?
+        std.sys.Fs.write_atomic("$parts/one.json", r#"{"type":"text","text":"first"}"#)?
+        std.sys.Fs.write_atomic("$parts/two.json", r#"{"type":"text","text":"second"}"#)?
+        let changes: Vec<Change> = []
+        let pending = Map.new<str, str>()
+        let incomplete = false
+        legacy_opencode(mut changes, root, mut pending, mut incomplete, false)?
+        assert !incomplete && changes.len() == 1 && changes[0].docs[0].body.contains("second")
+        let marker = changes[0].marker.clone()
+        std.sys.Fs.write_atomic(peer, r#"{"id":"b","title":"Healthy"}"#)?
+        for source in ["$parts/two.json", "$parts/one.json", parts.clone(), "$root/message/a"] {
+            std.sys.Fs.rename(source, "$source-away")?
+            changes.clear()
+            pending.insert_str_view(session, marker.clone())
+            incomplete = false
+            legacy_opencode(mut changes, root, mut pending, mut incomplete, false)?
+            assert incomplete && changes.len() == 1 && changes[0].path == peer
+            pending.insert_str_view(session, marker.clone())
+            incomplete = false
+            assert (try legacy_opencode(mut changes, root, mut pending, mut incomplete, true)) is .Err(.Mismatch)
+        }
+        std.sys.Fs.rename(session, "$session-away")?
+        pending.insert_str_view(session, marker.clone())
+        incomplete = false
+        changes.clear()
+        legacy_opencode(mut changes, root, mut pending, mut incomplete, false)?
+        assert !incomplete && pending.contains(session) && changes.len() == 1 && changes[0].path == peer
+    }
+}
+
+test "Antigravity isolates a damaged log and a failed database without publishing its fallback" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-agy")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "agy")?
+        let row = r#"{"source":"USER","type":"USER_INPUT","content":"orchard"}"#
+        for id in ["broken", "db", "peer"] {
+            let logs = "$root/brain/$id/.system_generated/logs"
+            std.sys.Fs.make_dir_all(logs)?
+            if id == "broken" { std.sys.Fs.write_atomic("$logs/transcript.jsonl", "null")? }
+            else { std.sys.Fs.write_atomic("$logs/transcript.jsonl", row)? }
+        }
+        std.sys.Fs.make_dir_all("$root/conversations")?
+        std.sys.Fs.write_atomic("$root/conversations/db.db", "invalid database")?
+        let changes: Vec<Change> = []
+        let pending = Map.new<str, str>()
+        pending.insert_str_view("$root/conversations/db.db", "old")
+        pending.insert_str_view("$root/brain/broken/.system_generated/logs/transcript.jsonl", "old")
+        pending.insert_str_view("$root/conversations/missing.db", "old")
+        let incomplete = false
+        scan_agy(mut changes, root, mut pending, mut incomplete, false)?
+        assert incomplete && changes.len() == 1 && changes[0].docs[0].id == "peer"
+        assert pending.contains("$root/conversations/missing.db")
+        incomplete = false
+        changes.clear()
+        assert (try scan_agy(mut changes, root, mut pending, mut incomplete, true)) is .Err(.Mismatch)
+        std.sys.Fs.rename("$root/brain/peer", "$root/offline")?
+        incomplete = false
+        changes.clear()
+        assert (try scan_agy(mut changes, root, mut pending, mut incomplete, false)) is .Err(.Mismatch)
+        assert changes.is_empty()
+    }
+}

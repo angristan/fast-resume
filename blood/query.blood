@@ -1,0 +1,255 @@
+namespace fr
+
+struct Filters {
+    text: str = ""
+    agents: Vec<str> = []
+    dirs: Vec<str> = []
+    date: str = ""
+}
+
+fn prefix(text: str, cap: u64) -> str {
+    let bytes: [u8] = text
+    let end = std.text.floor_char_boundary(text, cap)
+    (try std.text.from_utf8_slice(bytes[0..end])).ok() ?? ""
+}
+
+fn tail(text: str, start: u64) -> str {
+    let bytes: [u8] = text
+    if start >= bytes.len { return "" }
+    (try std.text.from_utf8_slice(bytes[start..bytes.len])).ok() ?? ""
+}
+
+priv fn choices(text: str, exclude: bool) -> Vec<str> {
+    let items: Vec<str> = []
+    for raw in text.split(",") {
+        let value = std.text.lower(raw.trim())
+        if value == "" || value == "!" { continue }
+        items.push(if exclude && !value.starts_with("!") { "!$value" } else { value.clone() })
+    }
+    items
+}
+
+priv fn clause(mut filters: Filters, token: str) {
+    let negative = token.starts_with("-")
+    let word = if negative { tail(token, 1) } else { token.clone() }
+    if word.starts_with("agent:") && word.len > 6 {
+        filters.agents = choices(tail(word, 6).replace("\"", ""), negative)
+    } else if word.starts_with("dir:") && word.len > 4 {
+        filters.dirs = choices(tail(word, 4).replace("\"", ""), negative)
+    } else if word.starts_with("date:") && word.len > 5 {
+        let value = std.text.lower(tail(word, 5).replace("\"", ""))
+        filters.date = if negative && !value.starts_with("!") { "!$value" } else { value.clone() }
+    } else {
+        if filters.text != "" { filters.text.push(" ") }
+        filters.text.push(token)
+    }
+}
+
+// The picker and the query planner must agree on which words are filters.
+// In particular, agent: inside a phrase belongs to that phrase.
+fn filter_tokens(query: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let token: str = ""
+    let quote = 0u32
+    let escaped = false
+    for c: u32 in query.chars() {
+        if escaped { escaped = false }
+        else if c == 92 { escaped = true }
+        else if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == 34 || (c == 39 && (token.is_empty() || token.ends_with(":") ||
+                  token.ends_with("(") || token == "+" || token == "-")) {
+            quote = c
+        } else if c <= 32 || std.text.is_whitespace(std.text.Char(c)) {
+            if !token.is_empty() { tokens.push(move token); token = "" }
+            continue
+        }
+        std.text.push_scalar(mut token, c)
+    }
+    if !token.is_empty() { tokens.push(move token) }
+    move tokens
+}
+
+fn parse_filters(query: str) -> Filters {
+    let filters = Filters {}
+    for token in filter_tokens(query) { clause(mut filters, token) }
+    filters
+}
+
+priv fn accepts_agent(items: Vec<str>, text: str) -> bool {
+    let include = false
+    let found = false
+    for raw in items {
+        let exclude = raw.starts_with("!")
+        let item = if exclude { tail(raw, 1) } else { raw.clone() }
+        let matched = text == item
+        if exclude && matched { return false }
+        if !exclude { include = true; found = found || matched }
+    }
+    !include || found
+}
+
+priv fn day(ns: i64) -> i64 needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns }
+    let offset = (try std.sys.Clock.zone_offset(stamp)).ok() ?? 0
+    // Avoid a calendar round trip. Floor before adding whole seconds so
+    // negative fractions and both nanosecond limits stay representable.
+    if offset >= -172800 && offset <= 172800 {
+        return std.i64.div_floor(std.i64.div_floor(ns, 1000000000) + offset, 86400)
+    }
+    std.time.days_from_civil(std.time.at_offset(stamp, offset).date)
+}
+
+// Preserve the union of arbitrarily long generated directory lists.
+// Splitting the includes into independent filters would intersect them.
+priv fn apply_directories(index: tallyho.Index, mut q: tallyho.Query, move dirs: tallyho.TagFilter,
+                          stop: std.sync.WaitFlag) fails { tallyho.Error } {
+    if dirs.include.len() + dirs.exclude.len() > 1024 {
+        dirs.include.sort()
+        dirs.include.dedup()
+        dirs.exclude.sort()
+        dirs.exclude.dedup()
+    }
+    if dirs.include.len() + dirs.exclude.len() <= 1024 {
+        q.tag_filters.push(move dirs)
+        return
+    }
+    let ids: Vec<str> = []
+    let _ = tallyho.visit_fast(index, tallyho.Query {}, .Keyword("dir_lower")) { id, values =>
+        if stop.is_set() { return false }
+        let pass = dirs.include.is_empty()
+        for value in values {
+            let .Keyword(path) = value else { continue }
+            for exclude in dirs.exclude { if path.contains(exclude) { return true } }
+            if !pass {
+                for include in dirs.include { if path.contains(include) { pass = true; break } }
+            }
+        }
+        if pass { ids.push(id.clone()) }
+        true
+    }?
+    if stop.is_set() { fail .Limit }
+    q.allowed_ids = .Some(move ids)
+}
+
+// Keep the cutoff inclusive even at i64.MIN. The distance from now to
+// MIN fits in u64, including when now is MAX.
+priv fn relative_date(date: str, neg: bool, now: i64) -> Option<tallyho.Range> {
+    let older = date.starts_with(">")
+    let spec = if date == "week" { "7d" } else if date == "month" { "30d" }
+        else if older || date.starts_with("<") { tail(date, 1) } else { date.clone() }
+    let units: Vec<str> = ["m", "h", "d", "w", "mo", "y"]
+    let seconds: Vec<u64> = [60, 3600, 86400, 604800, 2592000, 31536000]
+    for i in 0..units.len() {
+        let .Some(digits) = (try std.text.strip_suffix(spec, units[i])).ok() else { continue }
+        let .Some(n) = (try std.num.parse_u64(digits)).ok() else { return .None }
+        // The entire signed timestamp range fits in one unsigned duration.
+        let cutoff = std.u64.saturating_mul(n, seconds[i] * 1000000000)
+        let distance = now.to_u64().wrapping_sub(std.i64.MIN.to_u64())
+        let low = now.to_u64().wrapping_sub(std.num.min(distance, cutoff)).to_i64()
+        return .Some(tallyho.Range { name: "stamp", low, high: std.i64.MAX, exclude: .Some(older != neg) })
+    }
+    .None
+}
+
+// Consecutive segments can contain disjoint, ascending batches in newest-first
+// order. Reverse each run in place, then reverse the whole descending sequence.
+// An overlap takes the general sort, which accepts any partial permutation.
+priv fn order_calendar_keys(mut stamps: Vec<i64>) {
+    let n = stamps.len()
+    let start = 0u64
+    while start < n {
+        let end = start + 1
+        while end < n && stamps[end - 1] <= stamps[end] { end += 1 }
+        if start == 0 && end == n { return }
+        if start > 0 && stamps[start - 1] < stamps[end - 1] {
+            let keys = stamps.slice_mut(0, n)
+            keys.sort_i64()
+            return
+        }
+        for i in 0..(end - start) / 2 { stamps.swap(start + i, end - 1 - i) }
+        start = end
+    }
+    stamps.reverse()
+}
+
+// The clock exposes an offset at a timestamp. Check actual keys in this
+// snapshot so a midnight rollback can split a date into disjoint runs.
+priv fn civil_date(index: tallyho.Index, mut q: tallyho.Query, target: i64, neg: bool, stop: std.sync.WaitFlag,
+                   now: i64, calendar: Option<time.TimeZone>)
+    needs { std.sys.Clock } fails { tallyho.Error } {
+    // Two days on either side enclose even the extreme TZif offsets
+    // (-89999..93599 seconds). Clamp at the representable nanosecond edges.
+    let low = std.i64.saturating_mul(target - 2, 86400000000000)
+    let high = std.i64.saturating_mul(target + 3, 86400000000000)
+    let stamps: Vec<i64> = []
+    tallyho.visit_number_range(index, "stamp", low, high, stop) { stamp =>
+        stamps.push(stamp)
+        true
+    }?
+    if stop.is_set() { fail .Limit }
+    order_calendar_keys(mut stamps)
+    if calendar is .Some(zone) && calendar_offset(zone, stamps, now, target, stop)? is .Some(offset) {
+        fixed_day(mut q, target, offset, neg)
+        return
+    }
+    let start = 0i64
+    let last = 0i64
+    let inside = false
+    let found = false
+    for i in 0..stamps.len() {
+        if i % 256 == 0 && stop.is_set() { fail .Limit }
+        let stamp = stamps[i]
+        if i > 0 && stamp == stamps[i - 1] { continue }
+        if day(stamp) != target { inside = false; continue }
+        if !inside {
+            if !found { start = stamp }
+            else if !neg {
+                q.ranges.push(tallyho.Range { name: "stamp", low: last + 1, high: stamp - 1, exclude: .Some(true) })
+            }
+            if neg { q.ranges.push(tallyho.Range { name: "stamp", low: stamp, high: stamp, exclude: .Some(true) }) }
+            inside = true
+            found = true
+        }
+        last = stamp
+        if neg { q.ranges[q.ranges.len() - 1].high = stamp }
+    }
+    if !neg {
+        if found { q.ranges.push(tallyho.Range { name: "stamp", low: start, high: last }) }
+        else {
+            q.ranges.push(tallyho.Range { name: "stamp", low: std.i64.MIN, high: std.i64.MAX, exclude: .Some(true) })
+        }
+    }
+}
+
+// Compute in whole seconds before clipping to the representable nanoseconds.
+// An inclusive upper bound one nanosecond before midnight must not wrap.
+priv fn fixed_day(mut q: tallyho.Query, target: i64, offset: i64, neg: bool) {
+    let midnight = target * 86400 - offset
+    let next = midnight + 86400
+    let first = std.i64.div_floor(std.i64.MIN, 1000000000)
+    let last = std.i64.MAX / 1000000000
+    if next <= first || midnight > last {
+        if !neg {
+            q.ranges.push(tallyho.Range { name: "stamp", low: std.i64.MIN, high: std.i64.MAX, exclude: .Some(true) })
+        }
+        return
+    }
+    let low = std.i64.saturating_mul(midnight, 1000000000)
+    let high = if next > last { std.i64.MAX } else { next * 1000000000 - 1 }
+    q.ranges.push(tallyho.Range { name: "stamp", low, high, exclude: .Some(neg) })
+}
+
+priv fn apply_date(index: tallyho.Index, mut q: tallyho.Query, raw: str, now: i64, stop: std.sync.WaitFlag,
+                   utc: bool = false, calendar: Option<time.TimeZone> = .None)
+    needs { std.sys.Clock } fails { tallyho.Error } {
+    let neg = raw.starts_with("!")
+    let date = if neg { tail(raw, 1) } else { raw.clone() }
+    if date == "today" || date == "yesterday" {
+        if stop.is_set() { fail .Limit }
+        let delta = if date == "today" { 0i64 } else { 1i64 }
+        if utc { fixed_day(mut q, std.i64.div_floor(now, 86400000000000) - delta, 0, neg); return }
+        let target = day(now) - delta
+        civil_date(index, mut q, target, neg, stop, now, calendar)?
+    } else if relative_date(date, neg, now) is .Some(r) { q.ranges.push(move r) }
+}

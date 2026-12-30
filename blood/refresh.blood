@@ -1,0 +1,278 @@
+namespace fr
+
+@derive(std.Json, Copy)
+priv struct RefreshReport {
+    changed: u64 = 0
+    deleted: u64 = 0
+    elapsed: u64 = 0
+}
+
+priv fn refresh_label(total: u64, report: RefreshReport) -> str {
+    let details = if report.deleted > 0 { ", ${report.deleted} deleted" } else { "" }
+    let elapsed = if report.elapsed >= 1000000000 { "${decimal(report.elapsed, 1000000000)}s" }
+        else { "${report.elapsed / 1000000}ms" }
+    "refreshed: $total sessions, ${report.changed} changed$details, $elapsed"
+}
+
+// Only the picker child writes these records, one per line on stderr.
+// Stdout stays a single final RefreshReport. Never display raw child output.
+@derive(std.Json, Copy)
+priv enum RefreshIssue { Io, Corrupt, Unsupported, Missing, Settings, Limit, Full, Busy, Conflict, Invalid, Uncertain }
+
+priv fn refresh_issue(e: bsqlite.Error) -> RefreshIssue {
+    match e {
+        .Io | .BrokenPipe => .Io,
+        .Corrupt | .Truncated | .InvalidHeader => .Corrupt,
+        .Unsupported => .Unsupported,
+        .NotFound => .Missing,
+        .Usage | .UnseededRandom => .Settings,
+        .IntegerOverflow | .ResourceLimit => .Limit,
+        .Full => .Full,
+        .Busy => .Busy,
+        .Constraint => .Conflict,
+        .Mismatch | .Ambiguous | .Sql => .Invalid,
+        .Transaction => .Uncertain,
+    }
+}
+
+priv fn issue_label(issue: RefreshIssue) -> str {
+    match issue {
+        .Io => "I/O error",
+        .Corrupt => "corrupt or truncated data",
+        .Unsupported => "unsupported format or version",
+        .Missing => "source or index missing",
+        .Settings => "invalid settings or source path",
+        .Limit => "resource limit exceeded",
+        .Full => "disk full",
+        .Busy => "index or database busy",
+        .Conflict => "conflicting records",
+        .Invalid => "inconsistent data",
+        .Uncertain => "could not confirm the write",
+    }
+}
+
+@derive(std.Json)
+priv struct ScanTiming {
+    agent: str
+    changed: u64
+    deleted: u64 = 0
+    elapsed: u64
+}
+
+priv fn timing_label(timing: ScanTiming) -> str {
+    let ms = timing.elapsed / 1_000_000
+    let fraction = "${1000 + ms % 1000}"
+    "refresh ${timing.agent}: ${ms / 1000}.${fraction[1..4]}s, changed=${timing.changed}, deleted=${timing.deleted}"
+}
+
+@derive(std.Json)
+priv enum RefreshEvent {
+    Waiting,
+    Discovering,
+    Opening,
+    ScanningStores { count: u64 },
+    Scanning { agent: str, changed: u64 },
+    Skipped { agent: str, issue: RefreshIssue },
+    Checking { changed: u64 },
+    Publishing { written: u64, changed: u64, deleted: u64 },
+    Reloading,
+    Merging,
+    Failed { issue: RefreshIssue },
+    Timing { scan: ScanTiming },
+}
+
+priv const REFRESH_PREFIX: str = "fr-progress "
+
+priv fn send_refresh(opts: Options, event: RefreshEvent) needs { std.sys.Stdio } {
+    if opts.picker_report {
+        std.sys.Stdio.eprintln("$REFRESH_PREFIX${std.json.encode(event)}")
+    } else if event is .Timing { scan } {
+        std.sys.Stdio.eprintln(timing_label(scan))
+    } else if event is .Skipped { agent, issue } {
+        std.sys.Stdio.eprintln("fr-blood: skipped $agent: ${issue_label(issue)}")
+    }
+}
+
+// Deletions are known only after reconciliation. Attribute them using the
+// agent-qualified keys already in the batch, without reading any store again.
+priv fn report_timings(move timings: Vec<ScanTiming>, deletes: Vec<str>, notify: RefreshEvent -> ()) {
+    if timings.is_empty() { return }
+    for key in deletes {
+        let end = key.find(":") ?? key.len()
+        for timing in mut timings {
+            if timing.agent == key[0..end] || timing.agent == "fixtures" {
+                timing.deleted += 1
+                break
+            }
+        }
+    }
+    for scan in move timings { notify(.Timing { scan: move scan }) }
+}
+
+priv struct RefreshProgress {
+    started: u64 = 0
+    check_generation: bool = false
+    merging: bool = false
+    phase: str = ""
+    agent: str = ""
+    failure: str = ""
+    skipped: str = ""
+    requested: Option<str> = .None
+    requested_failed: bool = false
+    report: RefreshReport = RefreshReport {}
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    skipping: bool = false
+    timings: Vec<str> = []
+}
+
+priv fn progress_line(mut progress: RefreshProgress, line: str) {
+    if !line.starts_with(REFRESH_PREFIX) { return }
+    let .Ok(event) = try std.json.decode<RefreshEvent>(line[REFRESH_PREFIX.len()..line.len()]) else { return }
+    match event {
+        .ScanningStores { count } => { progress.phase = "scanning $count stores" },
+        .Skipped { agent, issue } => {
+            if !agent_names().contains(agent) { return }
+            let requested = progress.requested is .Some(name) && name == agent
+            if requested { progress.requested_failed = true }
+            if requested || progress.skipped.is_empty() { progress.skipped = "$agent: ${issue_label(issue)}" }
+            return
+        },
+        .Scanning { agent, changed } => {
+            if !agent_names().contains(agent) { return }
+            progress.agent = agent.clone()
+            progress.phase = "scanning $agent, $changed changed so far"
+            return
+        },
+        .Failed { issue } => {
+            let source = if progress.agent.is_empty() { "" } else { "${progress.agent}: " }
+            progress.failure = "$source${issue_label(issue)}"
+            return
+        },
+        .Timing { scan } => {
+            if progress.timings.len() < 2 * agent_names().len() && agent_names().contains(scan.agent) {
+                progress.timings.push(timing_label(scan))
+            }
+            return
+        },
+        .Waiting => { progress.phase = "waiting for another refresh" },
+        .Discovering => { progress.phase = "finding session stores" },
+        .Opening => { progress.phase = "reading index" },
+        .Checking { changed } => { progress.phase = "checking $changed changed sessions" },
+        .Publishing { written, changed, deleted } => {
+            let details = if deleted == 0 { "" } else { ", $deleted deleted" }
+            // The first event describes a plan. Later counts follow commits.
+            if written != 0 { progress.check_generation = true }
+            progress.phase = "indexing $written/$changed changed$details"
+        },
+        .Reloading => {
+            progress.check_generation = true
+            progress.phase = "loading refreshed index"
+        },
+        .Merging => {
+            progress.check_generation = true
+            progress.merging = true
+            progress.phase = "merging index segments"
+        },
+    }
+    progress.agent = ""
+}
+
+// A read can contain part of a line or several records. Discard overlong
+// lines through the next newline, including any valid-looking suffix.
+priv fn progress_bytes(mut progress: RefreshProgress, bytes: [u8]) {
+    for b in bytes {
+        if b == 10 {
+            if !progress.skipping {
+                let text = progress.line.to_str() ?? ""
+                progress_line(mut progress, text)
+            }
+            progress.line.clear()
+            progress.skipping = false
+        } else if progress.line.len() >= 512 {
+            progress.skipping = true
+        } else if !progress.skipping {
+            progress.line.push_byte(b)
+        }
+    }
+}
+
+priv fn refresh_progress(progress: RefreshProgress, now: u64) -> str {
+    let seconds = std.u64.saturating_sub(now, progress.started) / 1_000_000_000
+    let phase = if progress.phase.is_empty() { "refreshing session stores" } else { progress.phase.clone() }
+    if seconds > 0 { "$phase, ${seconds}s" } else { phase }
+}
+
+priv fn refresh_failure(progress: RefreshProgress) -> str {
+    let elapsed = std.u64.saturating_sub(std.perf.now_ns(), progress.started)
+    "Refresh failed after ${decimal(elapsed, 1_000_000_000)}s: ${progress.failure}."
+}
+
+// The child uses the ordinary cache locks and atomic publication path. It
+// has no terminal streams and cannot enter interactive selection.
+fn start_refresh(scope_agent: Option<str>) -> Option<std.sys.IoChild> needs { std.sys.Process, std.os.Libc } {
+    let .Some(program) = (try std.os.self_path()).ok() else { return .None }
+    let args: Vec<str> = ["--picker-refresh", "--picker-report", "--json"]
+    if scope_agent is .Some(agent) { args.push("--agent"); args.push(agent.clone()) }
+    let cmd = std.sys.Command {
+        program, args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0,
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    match (try std.sys.spawn_io(cmd, options)) {
+        .Ok(child) => .Some(move child),
+        .Err(_) => .None,
+    }
+}
+
+fn stop_child(move slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move slot {
+        .Some(child) => std.sys.IoChild.abort(move child),
+        .None => (),
+    }
+}
+
+priv fn poll_refresh(mut slot: Option<std.sys.IoChild>, until: u64, mut progress: RefreshProgress)
+    -> Option<bool> needs { std.sys.Process } {
+    match slot.take() {
+        .None => {
+            progress.failure = "could not start the refresh process"
+            .Some(false)
+        },
+        .Some(child) => {
+            // Check exit first so a final diagnostic cannot race the last
+            // drain. Each poll is nonblocking, with bounded work per frame.
+            let status = try child.try_wait()
+            let bytes = std.bytes.Bytes.new()
+            for _ in 0..4 {
+                let .Ok(n) = try child.read_stderr_within(mut bytes, 0) else { break }
+                if n == 0 { break }
+                progress_bytes(mut progress, bytes.view_of())
+                bytes.clear()
+            }
+            if status is .Ok(.None) && std.perf.now_ns() < until {
+                stop_child(std.mem.replace(mut slot, .Some(move child)))
+                return .None
+            }
+            defer std.sys.IoChild.abort(move child)
+            if !(status is .Ok(.Some(.Code { code: 0 }))) {
+                if status is .Ok(.None) { progress.failure = "refresh timed out" }
+                else if status.is_err() { progress.failure = "could not check the refresh process" }
+                else if progress.failure.is_empty() { progress.failure = "refresh process stopped unexpectedly" }
+                return .Some(false)
+            }
+            progress.failure = "invalid refresh report"
+            if (try child.read_stdout_within(mut bytes, 0)).is_err() { return .Some(false) }
+            let .Ok(text) = try bytes.to_str() else { return .Some(false) }
+            let .Ok(counts) = try std.json.decode<RefreshReport>(text) else { return .Some(false) }
+            progress.report = counts
+            if progress.requested_failed {
+                progress.failure = progress.skipped.clone()
+                return .Some(false)
+            }
+            progress.phase = "loading refreshed index"
+            progress.failure = ""
+            .Some(true)
+        },
+    }
+}

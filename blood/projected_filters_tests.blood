@@ -1,0 +1,127 @@
+namespace fr
+
+priv fn retry_snapshot(root: str, opts: Options)
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let sessions = read_sessions(root, .None, opts, .Refresh) { _ => () }?
+    close_sessions(move sessions)
+}
+
+test "a busy first read retries before source discovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fr-first-read")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", []) else { assert false; return }
+        let _ = tallyho.commit(root, tallyho.Batch { documents: [tallyho.Document { id: "x" }] })?
+        provide { std.sys.Env.Test } {
+            // Without HOME, source discovery fails. A blocked refresh
+            // must return Busy first, then discover on a successful pin.
+            std.sys.Env.Test.unset("HOME")
+            {
+                let lock = std.sys.Fs.open("$root/LOCK", .ReadWriteCreateNoFollow)?
+                defer std.sys.Fs.close_quiet(move lock)
+                std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+                let attempt = try retry_snapshot(root, opts)
+                assert attempt is .Err(.Busy) && refresh_interval(0, attempt) == 16_000_000
+                assert refresh_interval(1, attempt) == 250_000_000
+            }
+            let attempt = try retry_snapshot(root, opts)
+            assert attempt is .Err(.Usage) && refresh_interval(0, attempt) == 250_000_000
+        }
+    }
+}
+
+test "the first snapshot deadline wakes an idle picker without spinning during confirmation" {
+    let state = Picker { query: "", hits: [], refreshing: true }
+    let progress = RefreshProgress { started: 7 }
+    let early = 7 + refresh_interval(0, .Err(.Busy))
+    assert refresh_deadline(state, progress, 7, early, .None) == early
+    assert refresh_deadline(state, progress, 7, early, .Some(false)) == early
+    let ordinary = 7 + refresh_interval(0, .Err(.NotFound))
+    assert ordinary == 7 + refresh_interval(0, .Ok(()))
+    assert refresh_deadline(state, progress, 7, ordinary, .None) == early
+    assert refresh_deadline(state, progress, 7, ordinary, .Some(true)) == 100_000_007
+    state.prompt = true
+    assert refresh_deadline(state, progress, early + 1, early, .None) == early + 100_000_001
+    assert refresh_deadline(state, progress, early + 1, early, .Some(true)) == 0
+    state.prompt = false
+    state.refreshing = false
+    assert refresh_deadline(state, progress, 7, early, .None) == 0
+}
+
+priv fn projected_pages(sessions: Sessions, opts: Options, expected: Vec<str>)
+    needs { std.sys.Clock } fails { tallyho.Error } {
+    let query = "agent:codex,claude,opencode dir:API,!old date:today"
+    for offset in 0..=expected.len() {
+        let page = rank(sessions, opts, query, 0, offset, 2)?
+        assert page.total == expected.len()
+        assert page.hits.len() == std.num.min(2, expected.len() - offset)
+        for i in 0..page.hits.len() { assert page.hits[i].id == expected[offset + i] }
+    }
+}
+
+test "projected filters page live sessions in timestamp order across reload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks.Deterministic, MidnightShift } {
+        let temp = std.r#test.TempDir.with_prefix("fr-projected")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--demo"]) else { assert false; return }
+        // MidnightShift puts [30, 60) minutes back in yesterday.
+        let minute = 60000000000i64
+        let first = tallyho.Batch {}
+        example(mut first, "claude", "early", 0, "/API", "test", "")
+        example(mut first, "codex", "gone", 80 * minute, "/api", "test", "")
+        example(mut first, "claude", "moved", 20 * minute, "/api", "test", "")
+        example(mut first, "codex", "updated", 30 * minute, "/api", "test", "")
+        example(mut first, "codex", "late", 60 * minute, "/api", "test", "")
+        example(mut first, "opencode", "hidden", 70 * minute, "/api", "test", "")
+        assert tallyho.commit(root, first)? == 1
+        let visible = Set.new<str>()
+        let _ = visible.insert("codex")
+        let _ = visible.insert("claude")
+        let index = open_previous(root, .Cached)?
+        let sessions = Sessions { index, visible, restricted: true, location: root.clone(), disk: 0 }
+        defer close_sessions(move sessions)
+
+        let edit = tallyho.Batch { deletes: ["codex:gone"] }
+        example(mut edit, "claude", "moved", 90 * minute, "/api/old", "test", "")
+        example(mut edit, "codex", "updated", 75 * minute, "/api", "test", "")
+        example(mut edit, "claude", "middle", 15 * minute, "/repo/Api", "test", "")
+        example(mut edit, "claude", "other", 85 * minute, "/web", "test", "")
+        example(mut edit, "codex", "yesterday", 45 * minute, "/api", "test", "")
+        assert tallyho.commit(root, edit)? == 2
+        projected_pages(sessions, opts, ["gone", "late", "moved", "early"])?
+        assert tallyho.reload_if_changed(root, mut sessions.index)?
+        projected_pages(sessions, opts, ["updated", "late", "middle", "early"])?
+    }
+}
+
+test "projected picker opens two large maps and hydrates both sides of a page boundary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks, MidnightShift } {
+        let temp = std.r#test.TempDir.with_prefix("fr-projected-maps")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--demo"]) else { assert false; return }
+        for g in 0..2u64 {
+            let batch = tallyho.Batch {}
+            for i in 0..4096u64 {
+                let id = 10000 + g * 4096 + i
+                example(mut batch, "codex", "$id", id.to_i64(), "/repo/API/$id", "Title $id", "Reply $id")
+            }
+            assert tallyho.commit(root, batch)? == g + 1
+            assert std.sys.Fs.lstat("$root/seg-${g + 1}.th")?.len >= 262144
+        }
+        let index = open_previous(root, .Initial)?
+        let visible = Set.new<str>()
+        let _ = visible.insert("codex")
+        let sessions = Sessions { index, visible, restricted: true, location: root.clone(), disk: 0 }
+        defer close_sessions(move sessions)
+        let page = rank(sessions, opts, "agent:codex dir:api", 0, 4095, 2)?
+        assert page.total == 8192 && page.hits.len() == 2
+        assert page.hits[0].id == "14096" && page.hits[0].directory == "/repo/API/14096"
+        assert page.hits[1].id == "14095" && page.hits[1].title == "Title 14095"
+        let messages: Vec<u64> = [42]
+        assert session_preview(sessions, page.hits[1], mut messages).contains("Reply 14095")
+        assert messages.is_empty()
+    }
+}

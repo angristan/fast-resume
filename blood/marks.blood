@@ -1,0 +1,103 @@
+namespace fr
+
+// One append-only buffer per worker owns paths and markers. Building a
+// single lookup table in snapshot order preserves the first nonempty
+// marker for a path, unless any row requires a retry.
+@derive(Copy)
+priv struct MarkRow {
+    start: u64
+    marker: u64
+    end: u64
+    hash: u64
+}
+
+priv struct MarkBatch {
+    data: Vec<u8>
+    rows: Vec<MarkRow>
+}
+
+priv fn mark_batch(rows: u64) -> MarkBatch {
+    let count = std.num.min(rows, 131072u64)
+    MarkBatch { data: Vec.with_capacity(count * 160), rows: Vec.with_capacity(count) }
+}
+
+priv fn add_mark(mut batch: MarkBatch, path: str, marker: str) {
+    let start = batch.data.len()
+    batch.data.push_str(path)
+    batch.data.push_str(marker)
+    batch.rows.push(MarkRow {
+        start, marker: start + path.len(), end: batch.data.len(), hash: std.hash.wyhash(path, 0)
+    })
+}
+
+priv struct StoreMarkers {
+    paths: Map<str, str> = Map.new()
+    batches: Vec<MarkBatch> = []
+    // Legacy sessions can move between projects without changing ID.
+    legacy: Map<str, str> = Map.new()
+}
+
+priv fn mark_legacy(mut group: StoreMarkers, path: str, move id: str, marker: str) {
+    group.paths.insert_str_view(path, "")
+    group.legacy.insert(move id, marker.clone())
+}
+
+@derive(Copy)
+priv struct FileMark {
+    block: u64
+    start: u64
+    marker: u64
+    end: u64
+    next: u64
+}
+
+priv struct FileMarks {
+    slots: Vec<u64> = []
+    spans: Vec<FileMark> = []
+    data: Vec<Vec<u8>> = []
+}
+
+// Bucket links are one-based. A hash alone is never evidence of a match.
+priv fn find_mark(files: FileMarks, path: [u8], hash: u64) -> Option<u64> {
+    let link = files.slots[hash & (files.slots.len() - 1)]
+    while link != 0 {
+        let span = files.spans[link - 1]
+        if std.bytes.eq(files.data[span.block].view_of()[span.start..span.marker], path) { return .Some(link - 1) }
+        link = span.next
+    }
+    .None
+}
+
+priv fn file_slot(files: FileMarks, path: [u8]) -> Option<u64> {
+    find_mark(files, path, std.hash.wyhash(path, 0))
+}
+
+priv fn file_marks(move batches: Vec<MarkBatch>) -> FileMarks {
+    let count: u64 = 0
+    for batch in batches { count += batch.rows.len() }
+    let size = 16u64
+    while size < count * 2 { size *= 2 }
+    let files = FileMarks { spans: Vec.with_capacity(count), slots: Vec.filled(size, 0) }
+    for batch in move batches {
+        let block = files.data.len()
+        files.data.push(move batch.data)
+        for row in batch.rows {
+            let key = files.data[block].view_of()[row.start..row.marker]
+            if find_mark(files, key, row.hash) is .Some(i) {
+                if row.end == row.marker { files.spans[i].end = files.spans[i].marker }
+                continue
+            }
+            let bucket = row.hash & (size - 1)
+            files.spans.push(FileMark {
+                block, start: row.start, marker: row.marker, end: row.end, next: files.slots[bucket]
+            })
+            files.slots[bucket] = files.spans.len()
+        }
+    }
+    move files
+}
+
+priv fn same_mark(files: FileMarks, slot: u64, marker: str) -> bool {
+    let span = files.spans[slot]
+    std.bytes.eq(files.data[span.block].view_of()[span.marker..span.end], marker)
+}

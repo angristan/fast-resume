@@ -1,0 +1,370 @@
+namespace fr
+
+fn parse_row(line: str) -> std.json.Value fails { bsqlite.Error } {
+    let .Some(row) = (try std.json.Value.parse(line)).ok() else { fail bsqlite.Error.Mismatch }
+    row
+}
+
+// A broken middle line may be followed by usable conversation. Never
+// treat trailing syntax damage or a structurally invalid message as EOF.
+@derive(Copy)
+priv struct LogHealth { damaged: bool = false, torn: bool = false }
+
+priv fn log_row(line: str, mut health: LogHealth) -> Option<std.json.Value> {
+    let row = (try std.json.Value.parse(line)).ok()
+    health.torn = row.is_none()
+    if health.torn { health.damaged = true }
+    move row
+}
+
+// An absent discriminator may simply mean a different record shape. An
+// explicit non-string must not silently turn a message into an unknown event.
+priv fn adapter_tag(row: std.json.Value, key: str) -> str fails { bsqlite.Error } {
+    if !row.is_object() { fail .Mismatch }
+    strict_field(row, key)?
+}
+
+priv fn adapter_text(row: std.json.Value, key: str, name: str) -> str fails { bsqlite.Error } {
+    let .Some(child) = row.get_view(key) else { return "" }
+    if child.is_null() { return "" }
+    let _ = part_kind(child)?
+    message_text(child, name)?
+}
+
+priv fn vibe_legacy_message(mut doc: Document, row: std.json.Value) fails { bsqlite.Error } {
+    let role = adapter_tag(row, "role")?
+    if role != "user" && role != "assistant" { return }
+    let origin = nested(row, "origin", "kind")
+    if origin != "" && origin != "user" && role == "user" { return }
+    let .Some(parts) = row.get_view("content") else { return }
+    if parts.is_null() { return }
+    let user = role == "user"
+    if parts.as_str_view() is .Some(raw) {
+        add_text(mut doc, raw, user)
+        return
+    }
+    if !parts.is_array() { fail .Mismatch }
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { fail .Mismatch }
+        if part.as_str_view() is .Some(raw) {
+            add_text(mut doc, raw, user)
+            continue
+        }
+        let kind = part_kind(part)?
+        if kind != "" && kind != "text" && kind != "input_text" { continue }
+        let text = message_text(part, "text")?
+        if text == "" { text = message_text(part, "input_text")? }
+        add_text(mut doc, text, user)
+    }
+}
+
+priv fn requests(mut doc: Document, rows: std.json.Value) fails { bsqlite.Error } {
+    if !rows.is_array() { fail .Mismatch }
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        if !row.is_object() { fail .Mismatch }
+        add_text(mut doc, adapter_text(row, "message", "text")?, true)
+        doc.stamp = event_time(row, "timestamp") ?? doc.stamp
+        if doc.directory == "" && row.get_view("contentReferences") is .Some(refs) {
+            for k in 0..refs.len() {
+                if refs.at_view(k) is .Some(item) && item.get_view("reference") is .Some(ref) {
+                    let path = nested(ref, "uri", "fsPath")
+                    if path.starts_with("/") { doc.directory = parent_of(path); break }
+                }
+            }
+        }
+        let .Some(parts) = row.get_view("response") else { continue }
+        if !parts.is_array() && !parts.is_null() { fail .Mismatch }
+        let lines: Vec<str> = []
+        for j in 0..parts.len() {
+            let .Some(part) = parts.at_view(j) else { continue }
+            let kind = adapter_tag(part, "kind")?
+            let tag = part_kind(part)?
+            if kind == "" { kind = move tag }
+            // Structured tool and reference values are not markdown.
+            let value = if kind == "" || kind == "markdownContent" || kind == "text" {
+                message_text(part, "value")?
+            } else { field(part, "value") }
+            if value != "" { lines.push(move value) }
+        }
+        add_text(mut doc, std.text.join(lines, "\n"), false)
+    }
+}
+
+priv fn vscode(mut doc: Document, row: std.json.Value) fails { bsqlite.Error } {
+    if row.get_view("requests") is .Some(items) {
+        if field(row, "sessionId") != "" { doc.id = field(row, "sessionId") }
+        doc.title = field(row, "customTitle")
+        doc.stamp = event_time(row, "creationDate") ?? doc.stamp
+        requests(mut doc, items)?
+        doc.stamp = event_time(row, "lastMessageDate") ?? doc.stamp
+    }
+}
+
+priv fn grok_time(row: std.json.Value, key: str) -> Option<i64> {
+    if row.get_view(key) is .Some(v) && v.as_i64() is .Some(n) && n > 0 && n <= 9223372036 {
+        return .Some(n * 1000000000)
+    }
+    event_time(row, key)
+}
+
+priv fn grok_rows(mut doc: Document, text: str) -> bool fails { bsqlite.Error } {
+    let turns: Vec<Turn> = []
+    let prompts: Vec<u64> = []
+    let indexed = false
+    let pending = ""
+    let latest = 0i64
+    let cleared = false
+    let health = LogHealth {}
+    for line in text.lines_views() {
+        if line.trim_view() == "" { continue }
+        let .Some(row) = log_row(line, mut health) else { pending = ""; continue }
+        let _ = part_kind(row)?
+        latest = std.num.max<i64>(latest, grok_time(row, "timestamp") ?? 0)
+        let .Some(params) = row.get_view("params") else { continue }
+        if params.is_null() { continue }
+        let _ = part_kind(params)?
+        let .Some(update) = params.get_view("update") else { continue }
+        if update.is_null() { continue }
+        let _ = part_kind(update)?
+        let kind = strict_field(update, "sessionUpdate")?
+        if kind == "rewind_marker" {
+            if health.damaged { fail .Mismatch }
+            pending = ""
+            let target: Option<u64> = if update.get_view("target_prompt_index") is .Some(v) { v.as_u64() }
+                else if update.get_view("targetPromptIndex") is .Some(v) { v.as_u64() } else { .None }
+            if target is .Some(n) && n < prompts.len() {
+                turns.truncate(prompts[n])
+                prompts.truncate(n)
+                cleared = n == 0
+            }
+            continue
+        }
+        let user = kind == "user_message_chunk"
+        if !user && kind != "agent_message_chunk" {
+            if pending.starts_with("user:") { pending = "" }
+            continue
+        }
+        let key = "reply:${nested(params, "_meta", "promptId")}"
+        if user {
+            if update.get_view("content") is .Some(c) && c.get_view("_meta") is .Some(m) && m.get_view("bashCommand") is .Some(_) {
+                pending = ""
+                continue
+            }
+            key = "user:"
+            if update.get_view("_meta") is .Some(meta) && meta.get_view("promptIndex") is .Some(v) && v.as_u64() is .Some(i) {
+                indexed = true
+                key.push("$i")
+            } else if indexed { pending = ""; continue }
+        }
+        let chunk = if update.get_view("content") is .Some(content) && content.is_object() {
+            let tag = part_kind(content)?
+            if tag == "" || tag == "text" { message_text(content, "text")? } else { field(content, "text") }
+        } else { read_parts(update, false, true)? }
+        if chunk == "" { continue }
+        if pending == key && !turns.is_empty() {
+            let last = turns.len() - 1
+            turns[last].text.push(chunk)
+        } else {
+            if user { prompts.push(turns.len()) }
+            turns.push(Turn { user, text: chunk })
+            pending = move key
+        }
+    }
+    if health.torn { fail .Mismatch }
+    if turns.is_empty() && cleared && !health.damaged { return false }
+    if latest > 0 { doc.stamp = latest }
+    for turn in turns { add_text(mut doc, turn.text, turn.user) }
+    true
+}
+
+priv fn yaml_scalar(raw: str) -> str {
+    let value = raw.trim()
+    if value == "" { return "" }
+    if value.starts_with("\"") { return (try std.json.decode<str>(value)).ok() ?? "" }
+    if value.starts_with("'") {
+        if value.len < 2 || !value.ends_with("'") { return "" }
+        let body = value[1..value.len - 1].clone()
+        if body.replace("''", "").contains("'") { return "" }
+        return body.replace("''", "'")
+    }
+    if "|>[{&*!%@`".contains(prefix(value, 1)) && value.byte(0) < 128 { return "" }
+    let parts = value.split(" #")
+    let text = parts[0].trim()
+    if text == "~" || std.text.lower(text) == "null" { return "" }
+    text
+}
+
+priv fn workspace_name(yaml: str) -> str {
+    let lines = yaml.lines()
+    let title = ""
+    let summary = ""
+    for i in 0..lines.len() {
+        if i + 1 < lines.len() && (lines[i + 1].starts_with(" ") || lines[i + 1].starts_with("\t")) { continue }
+        if lines[i].starts_with("name:") { title = yaml_scalar(tail(lines[i], 5)).trim() }
+        if lines[i].starts_with("summary:") { summary = yaml_scalar(tail(lines[i], 8)).trim() }
+    }
+    if title == "" { summary } else { title }
+}
+
+fn read_document(agent: str, path: str, meta: str, stamp: i64) -> Option<Document>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dir = parent_of(path)
+    let doc = Document { agent: agent.clone(), stamp }
+    let fx_updated: Option<i64> = .None
+    let fx_latest: Option<i64> = .None
+    // Metadata decides visibility without opening a potentially large log.
+    if agent == "fx" {
+        let info = source_json(meta)?
+        if !info.is_object() { fail .Mismatch }
+        if flag(info, "subagent_child") { return .None }
+        doc.id = field(info, "id")
+        if doc.id == "" { doc.id = leaf(dir) }
+        doc.directory = field(info, "workspace_root")
+        if doc.directory == "" { doc.directory = field(info, "origin_workspace_root") }
+        doc.title = field(info, "title")
+        if doc.title == "" && exists("$dir/display.json")? {
+            let display = try source_json("$dir/display.json")
+            if display is .Ok(row) { doc.title = field(row, "title") }
+        }
+        fx_updated = event_time(info, "updated_at_ms")
+        doc.stamp = event_time(info, "created_at_ms") ?? stamp
+    } else if agent == "grok" {
+        let info = source_json(meta)?
+        if !info.is_object() { fail .Mismatch }
+        let hidden = field(info, "session_kind").starts_with("subagent")
+        if info.get_view("hidden") is .Some(v) { hidden = v.as_bool() ?? hidden }
+        if hidden { return .None }
+        doc.id = nested(info, "info", "id")
+        if doc.id == "" { doc.id = leaf(dir) }
+        doc.directory = nested(info, "info", "cwd")
+        if doc.directory == "" { doc.directory = decode_path(leaf(parent_of(dir))) }
+        doc.title = field(info, "generated_title")
+        if doc.title == "" { doc.title = field(info, "session_summary") }
+        doc.stamp = grok_time(info, "updated_at") ?? grok_time(info, "last_active_at") ?? grok_time(info, "created_at") ?? stamp
+    }
+    let before = std.sys.Fs.lstat(path) catch { _ => fail .Io }
+    let .Some(text) = stable_text(path, before)? else { fail .Mismatch }
+    if text.trim_view() == "" { fail .Mismatch }
+    if agent == "grok" {
+        if !grok_rows(mut doc, text)? { return .None }
+    } else if agent == "kimi" {
+        let state = parse_row(text)?
+        doc.id = leaf(meta)
+        doc.title = field(state, "title")
+        if state.get_view("isCustomTitle") is .None && field(state, "customTitle") != "" { doc.title = field(state, "customTitle") }
+        let wire = "$meta/agents/main/wire.jsonl"
+        let log = if exists(wire)? { source_text(wire)? } else { "" }
+        let fallback = message_text(state, "lastPrompt")?
+        if log.trim_view() == "" && fallback == "" { fail bsqlite.Error.Mismatch }
+        if !kimi_rows(mut doc, log, fallback)? { return .None }
+        doc.stamp = event_time(state, "updatedAt") ?? event_time(state, "createdAt") ?? stamp
+        doc.directory = field(state, "cwd")
+        if doc.directory == "" { doc.directory = field(state, "workDir") }
+        if doc.directory == "" { doc.directory = nested(state, "custom", "cwd") }
+        // Scan-wide fallback mappings are applied after parsing the changed files.
+    } else if agent == "antigravity" {
+        doc.id = leaf(parent_of(parent_of(dir)))
+    } else if agent == "vibe" {
+        let info = source_json(meta)?
+        if !info.is_object() { fail .Mismatch }
+        doc.id = field(info, "session_id")
+        if doc.id == "" { doc.id = leaf(dir) }
+        doc.title = field(info, "title").trim()
+        let metadata = std.sys.Fs.lstat(meta) catch { _ => fail .Io }
+        doc.stamp = event_time(info, "end_time") ?? event_time(info, "start_time") ?? std.num.max(stamp, metadata.modified.ns)
+        doc.directory = nested(info, "environment", "working_directory")
+        doc.yolo = flag(info, "auto_approve") || nested(info, "agent_profile", "name") == "auto-approve"
+        if info.get_view("config") is .Some(config) && flag(config, "auto_approve") { doc.yolo = true }
+    } else if agent == "copilot-vscode" {
+        let name = leaf(path)
+        doc.id = prefix(name, name.len - (if name.ends_with(".jsonl") { 6u64 } else { 5u64 }))
+        if exists(meta)? {
+            let folder = field(source_json(meta)?, "folder")
+            if folder.starts_with("file://") { doc.directory = decode_path(tail(folder, 7)) }
+        }
+        let data = if path.ends_with(".json") { parse_row(text)? } else { vscode_log(text)? }
+        if data.get_view("requests") is .Some(items) && items.is_array() && items.len() == 0 { return .None }
+        vscode(mut doc, data)?
+    }
+    if agent != "grok" && agent != "kimi" && agent != "copilot-vscode" {
+        let health = LogHealth {}
+        let started = false
+        let detached = false
+        let saw_message = false
+        for line in text.lines_views() {
+            if line.trim_view() == "" { continue }
+            let .Some(row) = log_row(line, mut health) else { continue }
+            let kind = part_kind(row)?
+            if agent == "fx" {
+                if event_time(row, "timestamp_ms") is .Some(time) {
+                    fx_latest = .Some(std.num.max<i64>(fx_latest ?? time, time))
+                }
+                let .Some(event) = row.get_view("event") else { continue }
+                if event.is_null() { continue }
+                let _ = part_kind(event)?
+                add_text(mut doc, adapter_text(event, "user", "text")?, true)
+                let steering = adapter_text(event, "steering", "text")?
+                if steering != "" {
+                    add_text(mut doc, steering, true)
+                    doc.turns -= 1
+                }
+                add_text(mut doc, adapter_text(event, "assistant", "text")?, false)
+                add_text(mut doc, adapter_text(event, "interrupted", "partial_text")?, false)
+            } else if agent == "vibe" { vibe_legacy_message(mut doc, row)? }
+            else if agent == "copilot-cli" {
+                let .Some(data) = row.get_view("data") else {
+                    if kind == "user.message" || kind == "assistant.message" { fail .Mismatch }
+                    continue
+                }
+                if field(row, "agentId") != "" || field(data, "agentId") != "" || field(data, "parentToolCallId") != "" { continue }
+                if kind == "session.start" {
+                    if strict_field(data, "detachedFromSpawningParentSessionId")? != "" { detached = true }
+                    let id = strict_field(data, "sessionId")?
+                    if id.trim_view() != "" { doc.id = move id; started = true }
+                    if doc.directory == "" { doc.directory = nested(data, "context", "cwd") }
+                } else if kind == "session.info" && doc.directory == "" && field(data, "infoType") == "folder_trust" {
+                    let words = std.text.split_whitespace(field(data, "message"))
+                    for j in 1..words.len() {
+                        if words[j - 1] == "Folder" && words[j].starts_with("/") { doc.directory = words[j].clone(); break }
+                    }
+                } else if kind == "session.title_changed" && field(data, "title").trim() != "" { doc.title = field(data, "title") }
+                else if kind == "user.message" || kind == "assistant.message" {
+                    saw_message = true
+                    let _ = part_kind(data)?
+                    add_text(mut doc, message_text(data, "content")?, kind == "user.message")
+                }
+            } else if agent == "antigravity" {
+                let source = adapter_tag(row, "source")?
+                if kind == "CONVERSATION_HISTORY" || kind == "EPHEMERAL_MESSAGE" { continue }
+                let user = source == "USER_EXPLICIT" || source == "USER"
+                if !user && !(source == "MODEL" && kind == "PLANNER_RESPONSE") { continue }
+                let content = message_text(row, "content")?
+                let text = if user { agy_input(content) } else { move content }
+                if text.trim_view() == "" { continue }
+                doc.stamp = event_time(row, "created_at") ?? doc.stamp
+                add_text(mut doc, text, user)
+            }
+        }
+        if health.torn { fail .Mismatch }
+        if detached || (started && doc.body == "" && !saw_message) {
+            if health.damaged { fail .Mismatch }
+            return .None
+        }
+    }
+    if agent == "fx" { doc.stamp = fx_updated ?? fx_latest ?? doc.stamp }
+    if agent == "vibe" && doc.title.trim_view() == "" { doc.title = "Vibe session" }
+    if agent == "copilot-cli" && doc.id == "" {
+        let name = leaf(path)
+        doc.id = if leaf(dir) == "session-state" { prefix(name, name.len - 6) } else { leaf(dir) }
+    }
+    if agent == "copilot-cli" && exists(meta)? {
+        let title = workspace_name(source_text(meta)?)
+        if title != "" { doc.title = move title }
+    }
+
+    if doc.id == "" || doc.title == "" || doc.body == "" { fail .Mismatch }
+    if !doc.has_user && agent != "vibe" { fail .Mismatch }
+    doc.title = short_title(doc.title)
+    .Some(doc)
+}

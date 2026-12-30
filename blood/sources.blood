@@ -1,0 +1,549 @@
+namespace fr
+
+// Normalized subset shared by local stores and synthetic fixtures.
+struct Document {
+    agent: str
+    id: str = ""
+    directory: str = ""
+    title: str = ""
+    stamp: i64
+    turns: i64 = 0
+    body: str = ""
+    messages: Vec<u64> = []
+    yolo: bool = false
+    has_user: bool = false
+    renamed: bool = false
+}
+
+fn short_title(raw: str) -> str {
+    trim_title(raw, 100, true)
+}
+
+fn trim_title(raw: str, limit: u64, words: bool) -> str {
+    let text = raw.trim_view()
+    if text.len <= limit { return text.to_owned() }
+    let result = ""
+    let count = 0u64
+    for c: u32 in text.chars() {
+        if count == limit {
+            if words && (try result.rfind(" ")).ok() is .Some(i) { result = prefix(result, i) }
+            result.push("...")
+            return result
+        }
+        std.text.push_scalar(mut result, c)
+        count += 1
+    }
+    result
+}
+
+priv fn injected(text: str) -> bool {
+    if text.starts_with("Warning: The maximum number of unified exec processes you can keep open is") ||
+        text.starts_with("Warning: Your account was flagged for potentially high-risk cyber activity") { return true }
+    if !text.starts_with("<") && !text.starts_with("#") && !text.starts_with("Warning:") { return false }
+    let lower = std.text.lower(text)
+    if lower.starts_with("# agents.md instructions") && lower.ends_with("</instructions>") { return true }
+    if lower.starts_with("warning: apply_patch was requested via ") && lower.ends_with("use the apply_patch tool instead of exec_command.") { return true }
+    let tags: Vec<str> = ["user_instructions", "environment_context", "skill", "user_shell_command", "turn_aborted",
+        "subagent_notification", "agent_message_board_notification", "codex_internal_context", "goal_context",
+        "recommended_plugins", "hook_prompt", "user_action"]
+    for tag in tags {
+        if lower.starts_with("<$tag") && lower.ends_with("</$tag>") { return true }
+    }
+    if lower.starts_with("<external_") && (try lower.find(">")).ok() is .Some(end) {
+        return lower.ends_with("</${lower[1..end]}>")
+    }
+    false
+}
+
+fn event_time(obj: std.json.Value, key: str) -> Option<i64> {
+    let .Some(raw) = obj.get_view(key) else { return .None }
+    if raw.as_i64() is .Some(ms) && ms > 0 && ms <= 9223372036854 { return .Some(ms * 1000000) }
+    if raw.as_str() is .Some(text) && (try std.time.parse_rfc3339(text)).ok() is .Some(t) { return .Some(t.ns) }
+    .None
+}
+
+fn field(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn strict_field(obj: std.json.Value, key: str) -> str fails { bsqlite.Error } {
+    let .Some(value) = obj.get_view(key) else { return "" }
+    let .Some(text) = value.as_str() else { fail .Mismatch }
+    text
+}
+
+// Missing and null text are legitimate, unlike explicit null discriminators.
+priv fn message_view(obj: std.json.Value, key: str, strict: bool = true) -> view str from { obj } fails { bsqlite.Error } {
+    let .Some(value) = obj.get_view(key) else { return "" }
+    if value.is_null() { return "" }
+    let .Some(text) = value.as_str_view() else {
+        if strict { fail .Mismatch }
+        return ""
+    }
+    text
+}
+
+priv fn message_text(obj: std.json.Value, key: str) -> str fails { bsqlite.Error } {
+    message_view(obj, key)?.to_owned()
+}
+
+fn text_parts(obj: std.json.Value, codex: bool) -> str {
+    (try read_parts(obj, codex, false)).ok() ?? ""
+}
+
+priv fn strict_parts(obj: std.json.Value, user: bool) -> str fails { bsqlite.Error } {
+    read_parts(obj, user, true)?
+}
+
+priv fn part_kind(part: std.json.Value) -> str fails { bsqlite.Error } {
+    if !part.is_object() { fail .Mismatch }
+    let _ = strict_field(part, "role")?
+    strict_field(part, "type")?
+}
+
+priv fn read_parts(obj: std.json.Value, codex: bool, strict: bool) -> str fails { bsqlite.Error } {
+    if strict && !obj.is_object() { fail .Mismatch }
+    let .Some(parts) = obj.get_view("content") else { return "" }
+    if parts.as_str() is .Some(s) { return s }
+    if strict && !parts.is_array() && !parts.is_null() { fail .Mismatch }
+    let texts = ""
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { continue }
+        let text = if part.as_str_view() is .Some(raw) { raw } else {
+            let kind = if strict { part_kind(part)? } else { field(part, "type") }
+            if kind != "text" && kind != "" && !(codex && (kind == "output_text" || kind == "input_text")) { continue }
+            message_view(part, "text", strict)?
+        }
+        if text == "" { continue }
+        if texts != "" { texts.push("\n") }
+        texts.push(text)
+    }
+    texts
+}
+
+fn add_text(mut doc: Document, text: str, user: bool) {
+    if text == "" { return }
+    if user { doc.has_user = true }
+    if user && doc.title == "" {
+        doc.title = if doc.agent == "vibe" { trim_title(text, 80, false) } else { short_title(text) }
+    }
+    if user || (doc.agent != "codex" && doc.agent != "pi" && doc.agent != "fx" &&
+        doc.agent != "grok" && doc.agent != "antigravity" && doc.agent != "cursor" && doc.agent != "kimi") {
+        doc.turns += 1
+    }
+    append_message(mut doc, text, user)
+}
+
+// Each byte offset points to a prefix inserted here. A leading » or two
+// spaces inside a message are ordinary text, even after a hard newline.
+priv fn append_message(mut doc: Document, text: str, user: bool) {
+    doc.messages.push(doc.body.len())
+    if user { doc.body.push("» ") } else { doc.body.push("  ") }
+    doc.body.push(text)
+    doc.body.push("\n")
+}
+
+priv fn codex_id(name: str, meta: str) -> str {
+    let stem = (try std.text.strip_suffix(name, ".jsonl")).ok() ?? name.clone()
+    if stem.len >= 36 {
+        let id = tail(stem, stem.len - 36)
+        if id.len == 36 && id.byte(8) == 45 && id.byte(13) == 45 && id.byte(18) == 45 && id.byte(23) == 45 {
+            let digits = id.replace("-", "")
+            if digits.len == 32 && (try std.enc.hex_decode_vec(digits)).ok() is .Some(_) { return id }
+        }
+    }
+    if meta != "" { return meta.clone() }
+    if (try stem.find("-")).ok() is .Some(i) { return tail(stem, i + 1) }
+    stem
+}
+
+priv fn codex_user(row: std.json.Value) -> Vec<str> fails { bsqlite.Error } {
+    let texts: Vec<str> = []
+    let .Some(parts) = row.get_view("content") else { return texts }
+    if parts.as_str_view() is .Some(value) {
+        let trimmed = value.trim_view()
+        if trimmed != "" && !injected(trimmed) { texts.push(value.to_owned()) }
+        return texts
+    }
+    if !parts.is_array() && !parts.is_null() { fail .Mismatch }
+    let labeled = false
+    let skip = false
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { continue }
+        let kind = if part.is_str() { "" } else { part_kind(part)? }
+        if kind != "input_text" && kind != "text" && kind != "" { continue }
+        let text = (part.as_str_view() ?? message_view(part, "text")?).trim()
+        if text == "" { continue }
+        if injected(text) { skip = true }
+        if kind == "input_text" && ((text == "</image>" && i > 0 && parts.at_view(i - 1) is .Some(prev) && field(prev, "type") == "input_image") ||
+            ((text == "<image>" || (text.starts_with("<image name=") && text.ends_with(">"))) &&
+            parts.at_view(i + 1) is .Some(next) && field(next, "type") == "input_image")) {
+            labeled = true
+            continue
+        }
+        texts.push(move text)
+    }
+    if skip { return [] }
+    if labeled && texts.is_empty() { texts.push("[Image]") }
+    texts
+}
+
+enum Transcript { Retain, Hidden, Parsed(Document) }
+
+// Permission hints affect the actual command, including an unconfirmed
+// picker handoff. Do not apply last-key-wins to conflicting evidence.
+priv fn unique_key(obj: std.json.Value, key: str) -> bool {
+    let .Object { keys, .. } = obj else { return false }
+    let seen = false
+    for i in 0..keys.len() {
+        if keys.get(i) != key { continue }
+        if seen { return false }
+        seen = true
+    }
+    seen
+}
+
+priv fn codex_bypass(row: std.json.Value) -> bool {
+    if !unique_key(row, "type") || !unique_key(row, "payload") { return false }
+    let .Some(p) = row.get_view("payload") else { return false }
+    if !unique_key(p, "approval_policy") || field(p, "approval_policy") != "never" ||
+        p.get_view("permission_profile").is_some() || !unique_key(p, "sandbox_policy") { return false }
+    let .Some(policy) = p.get_view("sandbox_policy") else { return false }
+    // Older writers used mode. A present but invalid type must never
+    // fall through to it, and two inconsistent fields grant nothing.
+    let typed = policy.get_view("type").is_some()
+    if typed && (!unique_key(policy, "type") || field(policy, "type") != "danger-full-access") { return false }
+    if policy.get_view("mode").is_none() { return typed }
+    unique_key(policy, "mode") && field(policy, "mode") == "danger-full-access"
+}
+
+priv fn claude_prompt(mut doc: Document, msg: std.json.Value, origin: str) fails { bsqlite.Error } {
+    let .Some(parts) = msg.get_view("content") else { return }
+    if parts.is_null() { return }
+    if !parts.is_array() && !parts.is_str() { fail .Mismatch }
+    let count = if parts.is_array() { parts.len() } else { 1u64 }
+    let start = doc.messages.len()
+    for i in 0..count {
+        let part = if parts.is_array() { parts.at_view(i) ?? parts } else { parts }
+        let text = if part.as_str_view() is .Some(raw) { raw } else {
+            let kind = part_kind(part)?
+            if kind != "" && kind != "text" { continue }
+            message_view(part, "text")?
+        }
+        if text.trim_view() == "" || text.starts_with("<command") || text.starts_with("<local-command") { continue }
+        if origin == "task-notification" || (origin == "" && text.starts_with("<task-notification>")) { continue }
+        if doc.title == "" { doc.title = short_title(text) }
+        append_message(mut doc, text, true)
+    }
+    if doc.messages.len() != start {
+        doc.has_user = true
+        doc.turns += 1
+    }
+}
+
+fn transcript(agent: str, name: str, stamp: i64, data: str, verify_hidden: bool = false) -> Transcript {
+    let doc = Document { agent: agent.clone(), stamp }
+    let events = 0i64
+    let prompts = 0i64
+    let seen_meta = false
+    let hidden = false
+    let assistant_only = false
+    let malformed = false
+    let torn_tail = false
+    if agent == "claude" {
+        doc.id = (try std.text.strip_suffix(name, ".jsonl")).ok() ?? ""
+    }
+    for line in data.lines_views() {
+        if line.trim_view() == "" { continue }
+        // Only syntax errors can be skipped. A decoded row with an invalid
+        // shape still invalidates the transcript, even if later rows parse.
+        let .Some(row) = (try std.json.Value.parse(line)).ok() else {
+            malformed = true
+            torn_tail = true
+            doc.yolo = false
+            continue
+        }
+        torn_tail = false
+        if !row.is_object() { return .Retain }
+        let .Some(kind) = (try strict_field(row, "type")).ok() else { return .Retain }
+        if (try strict_field(row, "role")).ok() is .None { return .Retain }
+        if agent == "codex" {
+            if doc.yolo && !unique_key(row, "type") { doc.yolo = false }
+            if kind == "turn_context" {
+                doc.yolo = codex_bypass(row)
+                continue
+            }
+            let .Some(p) = row.get_view("payload") else {
+                if kind == "response_item" || kind == "event_msg" || kind == "session_meta" { return .Retain }
+                continue
+            }
+            if !p.is_object() { return .Retain }
+            let .Some(event) = (try strict_field(p, "type")).ok() else { return .Retain }
+            let .Some(role) = (try strict_field(p, "role")).ok() else { return .Retain }
+            if kind == "session_meta" {
+                if !seen_meta && p.get_view("source") is .Some(source) {
+                    if source.get_view("subagent") is .Some(_) {
+                        if !verify_hidden { return .Hidden }
+                        hidden = true
+                    }
+                }
+                seen_meta = true
+                if doc.id == "" { doc.id = field(p, "id") }
+                if doc.directory == "" { doc.directory = field(p, "cwd") }
+            } else if kind == "event_msg" && event == "user_message" {
+                let .Some(prompt) = (try message_view(p, "message")).ok() else { return .Retain }
+                if prompt != "" {
+                    if events == 0 { doc.title = trim_title(prompt, 80, false) }
+                    events += 1
+                    add_text(mut doc, prompt, true)
+                }
+            } else if kind == "response_item" && role == "user" {
+                let .Some(texts) = (try codex_user(p)).ok() else { return .Retain }
+                for text in texts {
+                    if event == "message" {
+                        if prompts == 0 && events == 0 { doc.title = trim_title(text, 80, false) }
+                        prompts += 1
+                    }
+                    add_text(mut doc, text, true)
+                }
+            } else if kind == "response_item" && role == "assistant" {
+                let .Some(text) = (try strict_parts(p, true)).ok() else { return .Retain }
+                add_text(mut doc, text, false)
+            }
+        } else if kind == "custom-title" || (kind == "ai-title" && !doc.renamed) {
+            let custom = kind == "custom-title"
+            let key = if custom { "customTitle" } else { "aiTitle" }
+            let .Some(title) = (try strict_field(row, key)).ok() else { return .Retain }
+            if title.trim_view() == "" { continue }
+            doc.title = move title
+            doc.renamed = custom
+        } else if kind == "user" || kind == "assistant" {
+            if kind == "user" && doc.directory == "" { doc.directory = field(row, "cwd") }
+            if row.get_view("isMeta") is .Some(flag) {
+                if flag.as_bool() ?? false { continue }
+            }
+            let .Some(msg) = row.get_view("message") else { return .Retain }
+            if !msg.is_object() || (try strict_field(msg, "role")).ok() is .None ||
+                (try strict_field(msg, "type")).ok() is .None { return .Retain }
+            if kind == "user" {
+                if (try claude_prompt(mut doc, msg, nested(row, "origin", "kind"))).is_err() { return .Retain }
+            } else {
+                let .Some(text) = (try strict_parts(msg, false)).ok() else { return .Retain }
+                if text.trim_view() != "" { assistant_only = true }
+                add_text(mut doc, text, false)
+            }
+        }
+    }
+    if torn_tail || (hidden && malformed) { return .Retain }
+    if hidden { return .Hidden }
+    // A recognized, complete non-conversation is a real removal. A blank
+    // file, unknown record or incomplete write cannot establish one.
+    if !malformed && !doc.has_user && (assistant_only || (seen_meta && doc.id.trim_view() != "")) { return .Hidden }
+    if agent == "codex" {
+        doc.id = codex_id(name, doc.id)
+        doc.turns = if events > 0 { events } else { prompts }
+        if doc.turns == 0 { return .Retain }
+    }
+    if doc.id == "" || !doc.has_user || doc.title == "" { return .Retain }
+    .Parsed(doc)
+}
+
+fn opencode(path: str, mut partial: bool) -> Vec<Document> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let source = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move source)
+    let _ = source.exec("BEGIN")?
+    let docs: Vec<Document> = []
+    let tables = table_names(mut source)?
+    let modern = tables.contains("session_v2")
+    if modern { read_opencode(mut source, mut docs, mut partial, true, "", false, tables.contains("session_part"))? }
+    if !tables.contains("session") {
+        if !modern { fail bsqlite.Error.Mismatch }
+        return docs
+    }
+    let cursor = ""
+    if modern && tables.contains("kv") {
+        let rows = source.query("SELECT value FROM kv WHERE key='migration.v1-v2' AND value IS NOT NULL")?
+        if rows.len() > 1 { fail .Mismatch }
+        if !rows.is_empty() {
+            let state = parse_row(col(rows, 0, 0)?)?
+            if field(state, "phase") == "completed" { return docs }
+            if field(state, "phase") != "sessions" { fail .Mismatch }
+            cursor = strict_field(state, "cursor")?
+            if state.get_view("cursor") is .Some(_) && cursor.trim() == "" { fail .Mismatch }
+        }
+    }
+    read_opencode(mut source, mut docs, mut partial, false, cursor, modern, false)?
+    docs
+}
+
+priv fn legacy_role(msg: std.json.Value) -> str fails { bsqlite.Error } {
+    let role = strict_field(msg, "role")?
+    if role.trim() == "" { fail .Mismatch }
+    let _ = strict_field(msg, "type")?
+    role
+}
+
+priv fn legacy_part(part: std.json.Value) -> str fails { bsqlite.Error } {
+    let kind = part_kind(part)?
+    if kind.trim() == "" { fail .Mismatch }
+    if kind == "text" {
+        if part.get_view("text").is_none() { fail .Mismatch }
+        return strict_field(part, "text")?
+    }
+    ""
+}
+
+priv fn check_opencode_keys(mut source: bsqlite.Database, table: str, modern: bool, split: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let messages = if modern { "session_message" } else { "message" }
+    let keyed = !modern || column_names(mut source, messages)?.contains("id")
+    if split && !keyed { fail .Mismatch }
+    // A bad owner key can disappear behind a WHERE clause. Check identities
+    // and required columns even if no session needs its messages or parts.
+    let ids = source.query("SELECT id,parent_id FROM $table")?
+    let seen = Set.new<str>()
+    for i in 0..ids.len() {
+        let id = identity(ids, i, 0)?
+        if !seen.insert_str_view(id) { fail .Constraint }
+        if ids.cell(i, 1) is .Some(parent) && !parent.is_null() { let _ = identity(ids, i, 1)? }
+    }
+    let keys = if keyed { "session_id,id" } else { "session_id" }
+    let ordering = if modern { "seq" } else { "time_created" }
+    let tag = if modern { "type" } else { "id" }
+    let _ = source.query("SELECT $tag,data,$ordering FROM $messages LIMIT 0")?
+    let owners = source.query("SELECT $keys FROM $messages")?
+    let message_ids = Map.new<str, str>()
+    for i in 0..owners.len() {
+        let owner = identity(owners, i, 0)?
+        // An orphan could be a previously indexed message whose session
+        // key changed. Its original owner cannot safely be inferred.
+        if !seen.contains(owner) { fail .Constraint }
+        if keyed {
+            let id = identity(owners, i, 1)?
+            if message_ids.contains(id) { fail .Constraint }
+            message_ids.insert(move id, move owner)
+        }
+    }
+    if split || !modern {
+        let parts = if split { "session_part" } else { "part" }
+        let scoped = split || column_names(mut source, parts)?.contains("session_id")
+        let columns = if split { "message_id,session_id,type" } else if scoped { "message_id,session_id" } else { "message_id" }
+        let details = if split { "ordinal,type,data" } else { "time_created,data" }
+        let _ = source.query("SELECT $details FROM $parts LIMIT 0")?
+        let links = source.query("SELECT $columns FROM $parts")?
+        for i in 0..links.len() {
+            let id = identity(links, i, 0)?
+            if split {
+                // Split lookups always bind both IDs. Ignore unrelated parts.
+                let _ = identity(links, i, 1)?
+                let _ = identity(links, i, 2)?
+            } else if scoped {
+                // Legacy parts are looked up by message ID alone.
+                let owner = identity(links, i, 1)?
+                if message_ids.lookup(id) is .Some(expected) && expected != owner { fail .Constraint }
+            }
+        }
+    }
+}
+
+priv fn read_opencode(mut source: bsqlite.Database, mut docs: Vec<Document>, mut partial: bool,
+                      modern: bool, cursor: str, migrating: bool, split: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let table = if modern { "session_v2" } else { "session" }
+    check_opencode_keys(mut source, table, modern, split)?
+    let sql = "SELECT id,coalesce(directory,''),coalesce(title,''),coalesce(time_created,0),coalesce(time_updated,0) FROM $table WHERE parent_id IS NULL"
+    if migrating { sql.push(" AND id NOT IN (SELECT id FROM session_v2)") }
+    let rows = source.query(sql)?
+    for i in 0..rows.len() {
+        let id = col(rows, i, 0)?
+        if cursor != "" && id >= cursor { continue }
+        let stamp = std.num.max<i64>(number(rows, i, 3)?, number(rows, i, 4)?)
+        if stamp < 0 || stamp > 9223372036854 { fail bsqlite.Error.Mismatch }
+        let doc = Document {
+            agent: "opencode", id: id.clone(), directory: col(rows, i, 1)?,
+            title: col(rows, i, 2)?, stamp: stamp * 1000000,
+        }
+        if doc.title.trim() == "" { doc.title = "Untitled session" }
+        let query = if split { "SELECT type,data,id FROM session_message WHERE session_id=? ORDER BY seq" }
+            else if modern { "SELECT type,data FROM session_message WHERE session_id=? ORDER BY seq" }
+            else { "SELECT id,data FROM message WHERE session_id=? ORDER BY time_created" }
+        let msgs = source.query_params(query, [bsqlite.OwnedVal.text(id)])?
+        let complete = true
+        let count = 0i64
+        for j in 0..msgs.len() {
+            let kind = if modern { conversation_role(msgs, j)? } else { col(msgs, j, 0)? }
+            if modern {
+                if kind != "user" && kind != "assistant" { continue }
+            }
+            count += 1
+            // Catch only payload decoding. Query, layout and identity errors
+            // still abort the generation, even after an earlier bad payload.
+            let .Some(msg) = (try message_payload(msgs, j)).ok() else { complete = false; continue }
+            if modern {
+                let user = kind == "user"
+                let .Some(text) = (try inline_text(msg, user)).ok() else { complete = false; continue }
+                if split && !user && msg.get_view("content") is .Some(content)
+                    && content.is_array() && content.len() == 0 {
+                    if !split_reply(mut source, mut doc, col(msgs, j, 2)?)? { complete = false }
+                } else {
+                    add_text(mut doc, text, user)
+                }
+            } else {
+                let .Some(role) = (try legacy_role(msg)).ok() else { complete = false; continue }
+                if role != "user" && role != "assistant" { continue }
+                let parts = source.query_params("SELECT data FROM part WHERE message_id=? ORDER BY time_created",
+                    [bsqlite.OwnedVal.text(kind)])?
+                if !append_parts(mut doc, parts, false, role == "user") { complete = false }
+            }
+        }
+        if !complete { partial = true; continue }
+        doc.turns = count
+        docs.push(move doc)
+    }
+}
+
+priv fn identity(rows: bsqlite.RowSet, i: u64, j: u64) -> str fails { bsqlite.Error } {
+    let value = col(rows, i, j)?
+    if value.trim() == "" || value.contains("\x00") { fail .Mismatch }
+    value
+}
+
+priv fn message_payload(rows: bsqlite.RowSet, i: u64) -> std.json.Value fails { bsqlite.Error } {
+    let msg = parse_row(col(rows, i, 1)?)?
+    if !msg.is_object() { fail .Mismatch }
+    msg
+}
+
+priv fn inline_text(msg: std.json.Value, user: bool) -> str fails { bsqlite.Error } {
+    let _ = strict_field(msg, "role")?
+    let _ = strict_field(msg, "type")?
+    if user { return message_text(msg, "text")? }
+    strict_parts(msg, false)?
+}
+
+priv fn part_text(parts: bsqlite.RowSet, i: u64, split: bool) -> str fails { bsqlite.Error } {
+    let part = parse_row(col(parts, i, 0)?)?
+    if !split { return legacy_part(part)? }
+    let kind = part_kind(part)?
+    if kind != "" && kind != "text" { fail .Mismatch }
+    let .Some(value) = part.get_view("text") else { fail .Mismatch }
+    let .Some(text) = value.as_str() else { fail .Mismatch }
+    text
+}
+
+priv fn append_parts(mut doc: Document, parts: bsqlite.RowSet, split: bool, user: bool) -> bool {
+    for i in 0..parts.len() {
+        let .Some(text) = (try part_text(parts, i, split)).ok() else { return false }
+        add_text(mut doc, text, user)
+    }
+    true
+}
+
+priv fn split_reply(mut source: bsqlite.Database, mut doc: Document, message: str)
+    -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let parts = source.query_params(
+        "SELECT data FROM session_part WHERE message_id=? AND session_id=? AND type='text' ORDER BY ordinal",
+        [bsqlite.OwnedVal.text(message), bsqlite.OwnedVal.text(doc.id)])?
+    append_parts(mut doc, parts, true, false)
+}

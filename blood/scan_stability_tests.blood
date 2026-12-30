@@ -1,0 +1,186 @@
+namespace fr
+
+test "moving a session into an already scanned sibling invalidates discovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-move")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let first = std.r#test.TempDir.join(temp, "first")?
+        let last = std.r#test.TempDir.join(temp, "last")?
+        std.sys.Fs.make_dir_all(first)?
+        std.sys.Fs.make_dir_all(last)?
+        std.sys.Fs.write_atomic("$last/file-one.jsonl", "{}")?
+        std.sys.Fs.set_times(first, .Omit, .At { value: std.time.Timestamp { ns: 1000000000 } })?
+        let dirs: Vec<ScannedDir> = []
+        let pending = Map.new<str, str>()
+        pending.insert_str_view("$last/file-one.jsonl", "old")
+        let changes: Vec<Change> = []
+        let incomplete = false
+        let titles = Map.new<str, str>()
+        let a = std.os.DirFd.open_dir_nofollow(first)?
+        defer std.os.DirFd.close_quiet(move a)
+        let b = std.os.DirFd.open_dir_nofollow(last)?
+        defer std.os.DirFd.close_quiet(move b)
+        scan_tree(mut changes, "codex", first, a, mut pending, titles, "-", 1, mut incomplete, mut dirs)?
+        check_directories(dirs)?
+        std.sys.Fs.rename("$last/file-one.jsonl", "$first/file-one.jsonl")?
+        scan_tree(mut changes, "codex", last, b, mut pending, titles, "-", 1, mut incomplete, mut dirs)?
+        assert changes.is_empty() && pending.len() == 1
+        assert (try check_directories(dirs)) is .Err(.Io)
+    }
+}
+
+test "a growing transcript leaves stable sibling changes intact but substitution fails" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-growth")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.r#test.TempDir.join(temp, "file-one.jsonl")?
+        let peer = std.r#test.TempDir.join(temp, "file-two.jsonl")?
+        let row = r#"{"type":"event_msg","payload":{"type":"user_message","message":"First prompt"}}"#
+        std.sys.Fs.write_atomic(path, row)?
+        std.sys.Fs.write_atomic(peer, row)?
+        let before = std.sys.Fs.lstat(path)?
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b"\n")?
+        assert std.sys.Fs.lstat(path)?.file_id() == before.file_id()
+        let changes: Vec<Change> = []
+        let incomplete = false
+        let titles = Map.new<str, str>()
+        record_transcript(mut changes, "codex", leaf(path), before, path.clone(), "old", true, titles, titles, "", "", mut incomplete)?
+        assert incomplete && changes.is_empty()
+        record_transcript(mut changes, "codex", leaf(peer), std.sys.Fs.lstat(peer)?, peer.clone(), "new", false,
+                          titles, titles, "", "", mut incomplete)?
+        assert incomplete && changes.len() == 1 && changes[0].path == peer && changes[0].docs.len() == 1
+        std.sys.Fs.rename(path, "$path-original")?
+        std.sys.Fs.write_atomic(path, "$row\n$row")?
+        assert (try stable_text(path, before)) is .Err(.Io)
+        std.sys.Fs.rename(path, "$path-replacement")?
+        std.sys.Fs.symlink("$path-original", path)?
+        assert (try stable_text(path, before)) is .Err(.Io)
+    }
+}
+
+test "Codex titles reject malformed fields and stale probes while allowing legacy rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("fr-names")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "sessions")?
+        let path = std.r#test.TempDir.join(temp, "session_index.jsonl")?
+        let titles = Map.new<str, str>()
+        let row = r#"{"id":"one","thread_name":" Name "}"#
+        std.sys.Fs.write_atomic(path, "{}\n{\"id\":\"other\"}\n$row")?
+        let marker = codex_titles(dir, mut titles)?
+        assert titles.len() == 1 && titles.lookup("one") == .Some("Name")
+        for bad in ["[]", r#"{"id":2,"thread_name":"Bad"}"#, r#"{"id":"one","thread_name":false}"#] {
+            std.sys.Fs.write_atomic(path, bad)?
+            assert (try codex_titles(dir, mut titles)) is .Err(.Mismatch)
+        }
+        assert (try title_text(path, marker)) is .Err(.Io)
+        std.sys.Fs.rename(path, "$path-old")?
+        std.sys.Fs.symlink("$path-old", path)?
+        assert (try codex_titles(dir, mut titles)) is .Err(.Io)
+    }
+}
+
+test "Claude title sources validate project entries and sidecars before replacing titles" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-claude-names")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "projects")?
+        let dir = "$root/project"
+        std.sys.Fs.make_dir_all("$dir/one")?
+        let index = "$dir/sessions-index.json"
+        let sidecar = "$dir/one/custom-title.json"
+        std.sys.Fs.write_atomic("$dir/one.jsonl", r#"{"type":"user","message":{"role":"user","content":"Prompt"}}"#)?
+        let changes: Vec<Change> = []
+        let incomplete = false
+        let pending = Map.new<str, str>()
+        for bad in [r#"{"entries":{}}"#, r#"{"entries":[{"sessionId":"one","summary":2}]}"#] {
+            std.sys.Fs.write_atomic(index, bad)?
+            assert (try scan(mut changes, "claude", root, mut pending, mut incomplete)) is .Err(.Mismatch)
+        }
+        std.sys.Fs.write_atomic(index, r#"{"entries":[{},{"sessionId":"one","summary":"Summary"}]}"#)?
+        std.sys.Fs.write_atomic(sidecar, r#"{"customTitle":[]}"#)?
+        assert (try scan(mut changes, "claude", root, mut pending, mut incomplete)) is .Err(.Mismatch)
+        std.sys.Fs.write_atomic(sidecar, r#"{"customTitle":"Sidecar"}"#)?
+        scan(mut changes, "claude", root, mut pending, mut incomplete)?
+        assert changes.len() == 1 && changes[0].docs[0].title == "Sidecar"
+        let marker = signature(sidecar)?
+        let path = "$dir/one.jsonl"
+        let stat = std.sys.Fs.lstat(path)?
+        std.sys.Fs.rename(sidecar, "$sidecar-prev")?
+        std.sys.Fs.write_atomic(sidecar, r#"{"customTitle":"Other version"}"#)?
+        let result = try record_transcript(mut changes, "claude", "one.jsonl", stat, path.clone(), marker.clone(),
+                                           true, pending, pending, sidecar, marker, mut incomplete)
+        std.sys.Fs.rename("$sidecar-prev", sidecar)?
+        assert signature(sidecar)? == marker
+        assert result is .Err(.Io) && changes.len() == 1
+    }
+}
+
+test "Codex and Claude follow configured store roots and reject nested symlinks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-roots")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for agent in ["codex", "claude"] {
+            let root = std.r#test.TempDir.join(temp, agent)?
+            let target = "$root-real"
+            std.sys.Fs.make_dir_all("$target/day")?
+            std.sys.Fs.symlink(target, root)?
+            let path = "$root/day/session-one.jsonl"
+            let row = if agent == "codex" {
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"First prompt"}}"#
+            } else { r#"{"type":"user","message":{"role":"user","content":"Prompt"}}"# }
+            std.sys.Fs.write_atomic(path, row)?
+            let changes: Vec<Change> = []
+            let pending = Map.new<str, str>()
+            let incomplete = false
+            scan(mut changes, agent, root, mut pending, mut incomplete)?
+            assert !incomplete && changes.len() == 1 && changes[0].path == path
+            pending.insert_str_view(path, changes[0].marker.clone())
+            if agent == "codex" { assert unchanged_codex(root, pending)? }
+            std.sys.Fs.symlink("day", "$target/link")?
+            if agent == "codex" { assert (try unchanged_codex(root, pending)) is .Err(.Io) }
+            assert (try scan(mut changes, agent, root, mut pending, mut incomplete)) is .Err(.Io)
+            std.sys.Fs.rename("$target/link", "$root-link")?
+            let before = directory_stat(root, true)?
+            let pinned = std.os.DirFd.open_dir(root)?
+            defer std.os.DirFd.close_quiet(move pinned)
+            std.sys.Fs.rename(root, "$root-prev")?
+            std.sys.Fs.symlink("$target/day", root)?
+            let original = directory_entries(pinned)?
+            assert original.len() == 1 && original[0].name == "day"
+            assert (try check_directory(root, before, true)) is .Err(.Io)
+            std.sys.Fs.rename("$root-prev", root)?
+            check_directory(root, before, true)?
+        }
+    }
+}
+
+test "a pinned directory cannot supply a transcript from a temporary replacement root" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-source-swap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "sessions")?
+        let row = r#"{"type":"event_msg","payload":{"type":"user_message","message":"First prompt"}}"#
+        for target in ["original", "other"] {
+            std.sys.Fs.make_dir_all("$root-$target")?
+            std.sys.Fs.write_atomic("$root-$target/file-one.jsonl", row)?
+        }
+        std.sys.Fs.symlink("$root-original", root)?
+        let fd = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move fd)
+        let before = directory_stat(root, true)?
+        std.sys.Fs.rename(root, "$root-prev")?
+        std.sys.Fs.symlink("$root-other", root)?
+        let changes: Vec<Change> = []
+        let pending = Map.new<str, str>()
+        let titles = Map.new<str, str>()
+        let dirs: Vec<ScannedDir> = []
+        let incomplete = false
+        let result = try scan_tree(mut changes, "codex", root, fd, mut pending, titles, "-", 0, mut incomplete, mut dirs)
+        std.sys.Fs.rename("$root-prev", root)?
+        check_directory(root, before, true)?
+        assert result is .Err(.Io) && changes.is_empty()
+    }
+}

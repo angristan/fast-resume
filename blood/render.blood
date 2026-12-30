@@ -1,0 +1,187 @@
+namespace fr
+
+priv fn line(mut grid: terminal.Grid, x: u64, y: u64, width: u64, text: str, pen: terminal.Style) {
+    if width == 0 || x >= grid.cols || y >= grid.rows { return }
+    if terminal.has_term_hazard(text) {
+        let _ = terminal.put_str_clipped(mut grid, x, y, width, terminal.sanitize_visible(text), pen)
+    } else {
+        let _ = terminal.put_str_clipped(mut grid, x, y, width, text, pen)
+    }
+}
+
+priv fn draw_header(mut grid: terminal.Grid, state: Picker, theme: Palette) {
+    let name = "fast-resume"
+    let version = " v$VERSION"
+    line(mut grid, 0, 0, grid.cols, name, bold(theme.accent))
+    line(mut grid, name.len(), 0, grid.cols, version, terminal.default_style())
+    let shown = if state.hits.len() < state.total { "${state.hits.len()} of ${state.total}" } else { "${state.hits.len()}" }
+    let indexed = if active_tab(state) is .Some(i) { state.tabs[i].count } else { 0u64 }
+    let detail = "$shown shown / $indexed indexed   ${decimal(state.search_ns, 1000000)}ms"
+    let left = name.len() + version.len()
+    let x = std.num.max(left, grid.cols - std.num.min(detail.len(), grid.cols))
+    let status = if state.refreshing && state.refresh_status.is_empty() { "refreshing session stores" }
+        else { state.refresh_status.clone() }
+    if !status.is_empty() && x >= left + 8 {
+        let color = if state.refreshing { theme.warning } else { theme.muted }
+        line(mut grid, left + 2, 0, x - left - 4, fit_text(status, x - left - 4), terminal.style_fg(color))
+    }
+    line(mut grid, x, 0, grid.cols, detail, terminal.style_fg(theme.muted))
+}
+
+priv fn draw_footer(mut grid: terminal.Grid, state: Picker, theme: Palette) {
+    let status = if !state.problem.is_empty() { state.problem.clone() }
+        else if state.lost_selection && !state.hits.is_empty() { "Results changed. Select a row with Up/Down or click." }
+        else { state.notice.clone() }
+    let keys = [" Enter ", " Ctrl+Y ", " Tab ", " Ctrl+P ", " F1 ", " Esc "]
+    let descriptions = [" resume  ", " copy  ", " agent  ", " preview  ", " help  ", " quit"]
+    let y = grid.rows - 1
+    let x = 0u64
+    if !status.is_empty() {
+        // A short remnant before the key hints can hide the entire error.
+        // Keep the status readable, showing shortcuts only if they fit.
+        let width = grid.cols
+        let text = if status == SEARCH_PENDING && width < status.len() { "searching; press again" }
+            else { fit_text(status, width) }
+        line(mut grid, 0, y, width, text, terminal.style_fg(theme.warning))
+        x = text.str_width() + 2
+        for i in 0..keys.len() { width -= std.num.min(width, keys[i].len() + descriptions[i].len()) }
+        if x > width { return }
+    }
+    for i in 0..keys.len() {
+        let bg = if i == 0 { theme.accent } else { theme.key_bg }
+        line(mut grid, x, y, keys[i].len(), keys[i], terminal.style_full(theme.key_fg, bg, terminal.ATTR_NONE))
+        x += keys[i].len()
+        line(mut grid, x, y, descriptions[i].len(), descriptions[i], terminal.default_style())
+        x += descriptions[i].len()
+    }
+}
+
+priv fn age_label(minutes: u64) -> str {
+    if minutes == 0 { return "now" }
+    if minutes < 60 { return "${minutes}m" }
+    if minutes < 1440 { return "${minutes / 60}h" }
+    let days = minutes / 1440
+    if days < 30 { return "${days}d" }
+    if days < 365 { return "${days / 30}mo" }
+    "${days / 365}y"
+}
+
+priv fn fade(start: terminal.Color, end: terminal.Color, t: f64) -> terminal.Color {
+    let .Rgb { r: r0, g: g0, b: b0 } = start else { return end }
+    let .Rgb { r, g, b } = end else { return end }
+    preview_rgb(channel(r0, r, t), channel(g0, g, t), channel(b0, b, t))
+}
+
+priv fn channel(a: u8, b: u8, t: f64) -> u8 {
+    (a.to_f64() + (b.to_f64() - a.to_f64()) * t).to_u64().to_u8()
+}
+
+priv fn age_color(hours: u64, light: bool) -> terminal.Color {
+    let t = 1.0 - std.f64.exp(-0.0149 * hours.to_f64())
+    let recent = if light { preview_rgb(125, 100, 0) } else { preview_rgb(200, 180, 0) }
+    if t < 0.3 {
+        let fresh = if light { preview_rgb(0, 115, 45) } else { preview_rgb(100, 200, 50) }
+        return fade(fresh, recent, t / 0.3)
+    }
+    let middle = if light { preview_rgb(165, 85, 0) } else { preview_rgb(200, 100, 50) }
+    if t < 0.6 { return fade(recent, middle, (t - 0.3) / 0.3) }
+    let old = if light { preview_rgb(100, 80, 125) } else { preview_rgb(100, 100, 100) }
+    fade(middle, old, (t - 0.6) / 0.4)
+}
+
+@derive(Copy)
+priv struct Columns { agent: u64, title: u64, dir: u64, turns: u64, age: u64 }
+
+priv fn result_columns(width: u64) -> Columns {
+    let c = if width >= 100 { Columns { agent: 15, title: 0, dir: 32, turns: 7, age: 10 } }
+        else if width >= 72 { Columns { agent: 13, title: 0, dir: 22, turns: 6, age: 9 } }
+        else { Columns { agent: 13, title: 0, dir: 0, turns: 5, age: 8 } }
+    let fixed = c.agent + c.dir + c.turns + c.age + 4
+    c.title = std.num.max<u64>(16, width - std.num.min(width, fixed))
+    move c
+}
+
+priv fn draw_results(mut grid: terminal.Grid, area: Panel, state: Picker, theme: Palette, mut logos: Vec<Logo>)
+    needs { std.sys.Clock } {
+    panel_border(mut grid, area, " Sessions ", theme.panel_border)
+    if area.h <= 2 || area.w <= 2 { return }
+    let width = area.w - 2
+    let rows = area.h - 3
+    let c = result_columns(width)
+    let title = 1 + c.agent + 1
+    let dir = title + c.title + 1
+    let turns = dir + c.dir + 1
+    let age = turns + c.turns + 1
+    let end = 1 + width
+    let head = bold(theme.secondary)
+    let y = area.y + 1
+    line(mut grid, 1, y, c.agent, "  Agent", head)
+    if title < end { line(mut grid, title, y, end - title, "Title", head) }
+    if c.dir > 0 { line(mut grid, dir, y, c.dir, "Directory", head) }
+    if turns < end { line(mut grid, turns, y, end - turns, "Turns", head) }
+    if age < end { line(mut grid, age, y, end - age, "Age", head) }
+    if rows == 0 { return }
+    if state.hits.is_empty() {
+        line(mut grid, 1, y + 1, width, "  No sessions found", terminal.style_full(theme.muted, .Default, terminal.ATTR_ITALIC))
+        return
+    }
+    let now = std.sys.Clock.wall().ns
+    let hover = result_at(area, state.top, state.hits.len(), state.mouse_x, state.mouse_y)
+    for i in state.top..std.num.min(state.hits.len(), state.top + rows) {
+        let hit = state.hits[i]
+        let row = y + 1 + i - state.top
+        let selected = i == state.selected
+        let over = hover is .Some(j) && i == j
+        let bg: terminal.Color = if selected { theme.selected_bg } else if over { theme.filter_selected_bg } else { .Default }
+        let pen = terminal.style_full(if selected { theme.selected_fg } else { .Default }, bg, terminal.ATTR_NONE)
+        if selected || over { line(mut grid, 1, row, width, std.text.repeat(" ", width), pen) }
+        if selected { line(mut grid, 1, row, 1, "▸", pen) }
+        if state.art { logos.push(Logo { agent: hit.agent.clone(), x: 3, y: row }) }
+        let dx = if state.art { 5u64 } else { 2u64 }
+        let badge = agent_badge(hit.agent)
+        line(mut grid, 1 + dx, row, c.agent - dx, fit_text(badge, c.agent - dx),
+            terminal.style_full(badge_color(badge, state.light), bg, terminal.ATTR_BOLD))
+        if title < end {
+            let room = std.num.min(c.title, end - title)
+            line(mut grid, title, row, room, fit_text(hit.title, c.title), pen)
+        }
+        if c.dir > 0 {
+            line(mut grid, dir, row, c.dir, fit_text(display_path(hit.directory, state.home), c.dir),
+                terminal.style_full(theme.muted, bg, terminal.ATTR_NONE))
+        }
+        if turns < end { line(mut grid, turns, row, std.num.min(c.turns, end - turns), "${hit.turns}", pen) }
+        if age < end {
+            let minutes = if hit.stamp >= now { 0u64 } else { now.to_u64().wrapping_sub(hit.stamp.to_u64()) / 60000000000 }
+            line(mut grid, age, row, end - age, age_label(minutes),
+                terminal.style_full(age_color(minutes / 60, state.light), bg, terminal.ATTR_NONE))
+        }
+    }
+    if state.hits.len() > rows {
+        scrollbar(mut grid, area, y + 1, rows, state.hits.len() - rows, state.top, theme.muted)
+    }
+}
+
+priv fn draw(mut grid: terminal.Grid, data: Sessions, mut state: Picker) -> Vec<Logo> needs { std.sys.Clock } {
+    terminal.clear(mut grid)
+    terminal.hide_cursor(mut grid)
+    let logos: Vec<Logo> = []
+    let theme = palette(state.light)
+    if grid.cols < 24 || grid.rows < 10 {
+        line(mut grid, 0, 0, grid.cols, "Resize to at least 24×10", terminal.style_fg(theme.warning))
+        return logos
+    }
+    let layout = picker_layout(grid.cols, grid.rows, state.preview)
+    state.top = list_offset(state.top, state.selected, layout.results.h - 3, state.hits.len())
+    state.areas = tab_layout(state.tabs, active_agents(state), grid.cols, state.art)
+    draw_header(mut grid, state, theme)
+    draw_search(mut grid, state, theme)
+    draw_tabs(mut grid, state, theme, mut logos)
+    draw_results(mut grid, layout.results, state, theme, mut logos)
+    if layout.preview.h > 0 { draw_preview(mut grid, layout.preview, data, mut state, theme, mut logos) }
+    draw_footer(mut grid, state, theme)
+    if state.help || state.prompt {
+        draw_dialog(mut grid, state)
+        logos.clear()
+    }
+    move logos
+}

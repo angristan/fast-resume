@@ -1,0 +1,179 @@
+namespace fr
+
+priv fn optional_text(cols: Vec<str>, key: str) -> str {
+    if cols.contains(key) { "coalesce($key,'')" } else { "''" }
+}
+
+priv fn optional_number(cols: Vec<str>, key: str) -> str {
+    if cols.contains(key) { "coalesce($key,0)" } else { "0" }
+}
+
+priv fn seconds(rows: bsqlite.RowSet, i: u64, j: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(v) = rows.cell(i, j) else { fail bsqlite.Error.Mismatch }
+    let raw = if v.as_f64() is .Some(real) { real } else { number(rows, i, j)?.to_f64() }
+    if !(raw >= 0.0 && raw < 9223372036.0) { fail bsqlite.Error.Mismatch }
+    let whole = raw.to_i64()
+    whole * 1000000000 + ((raw - whole.to_f64()) * 1000000000.0 + 0.5).to_i64()
+}
+
+priv fn hermes_text(raw: str, user: bool) -> str {
+    let text = raw.trim()
+    if user && text.starts_with("[OUT-OF-BAND USER MESSAGE") {
+        if (try text.find("]\n")).ok() is .Some(i) { text = tail(text, i + 2).trim() }
+        return text.replace("[/OUT-OF-BAND USER MESSAGE]", "").trim()
+    }
+    if text.starts_with("[PRIOR CONTEXT") || text.starts_with("[CONTEXT COMPACTION") { return "" }
+    if user && (text.starts_with("[IMPORTANT:") || text.starts_with("[SYSTEM:") || text.starts_with("[System:") ||
+        text.starts_with("[CONTEXT") || text.starts_with("[ASYNC DELEGATION")) { return "" }
+    text
+}
+
+struct Turn { text: str, user: bool }
+
+priv fn hermes_body(records: bsqlite.RowSet, i: u64, user: bool) -> str fails { bsqlite.Error } {
+    let content = col(records, i, 1)?
+    // Only the user-steer projection below can supply a sidecar. Ordinary
+    // API payloads must never become searchable conversation text.
+    if user && !content.trim_view().starts_with("[OUT-OF-BAND USER MESSAGE") &&
+        records.cell(i, 4) is .Some(cell) && cell.as_str() is .Some(raw) {
+        let marker = raw.trim()
+        if (marker.starts_with("[OUT-OF-BAND USER MESSAGE]\n") ||
+            marker.starts_with("[OUT-OF-BAND USER MESSAGE — ")) &&
+            marker.contains("]\n") && marker.ends_with("\n[/OUT-OF-BAND USER MESSAGE]") {
+            return hermes_text(marker, true)
+        }
+    }
+    hermes_text(content, user)
+}
+
+priv fn hermes_turns(mut doc: Document, records: bsqlite.RowSet, mut seen: Map<str, u64>, mut turns: Vec<Turn>)
+    fails { bsqlite.Error } {
+    for k in 0..records.len() {
+        let role = conversation_role(records, k)?
+        if role != "user" && role != "assistant" { continue }
+        let user = role == "user"
+        let text = hermes_body(records, k, user)?
+        if text == "" { continue }
+        doc.stamp = std.num.max<i64>(doc.stamp, seconds(records, k, 3)?)
+        let uid = col(records, k, 2)?
+        if uid != "" && seen.lookup(uid) is .Some(n) {
+            turns[n] = Turn { text, user }
+        } else {
+            if uid != "" { seen.insert(move uid, turns.len()) }
+            turns.push(Turn { text, user })
+        }
+    }
+}
+
+priv fn hermes_session(rows: bsqlite.RowSet, chain: Vec<u64>) -> Document fails { bsqlite.Error } {
+    let i = chain[0]
+    let title = ""
+    for p in chain {
+        if title.trim() == "" { title = col(rows, p, 1)? }
+    }
+    if title.trim() == "" { title = col(rows, i, 10)? }
+    let cwd = col(rows, i, 2)?.trim()
+    if cwd == "" { cwd = col(rows, i, 9)?.trim() }
+    let stamp = std.num.max<i64>(seconds(rows, i, 3)?, std.num.max<i64>(seconds(rows, i, 4)?, seconds(rows, i, 5)?))
+    Document { agent: "hermes", id: col(rows, i, 0)?, title: short_title(title), stamp, directory: cwd }
+}
+
+priv fn hermes_visible(rows: bsqlite.RowSet, i: u64, mut branches: Set<u64>) -> bool fails { bsqlite.Error } {
+    if number(rows, i, 12)? != 0 { return false }
+    let excluded: Vec<str> = ["subagent", "cron", "webhook", "push", "kanban", "tool", "oneshot"]
+    if excluded.contains(identity(rows, i, 11)?) { return false }
+    let config = col(rows, i, 8)?
+    if config != "" {
+        let info = parse_row(config)?
+        if info.get_view("_delegate_from") is .Some(v) && !v.is_null() { return false }
+        if (info.get_view("_branched_from") is .Some(a) && !a.is_null()) ||
+            (info.get_view("_reset_from") is .Some(b) && !b.is_null()) { let _ = branches.insert(i) }
+    }
+    let _ = seconds(rows, i, 3)?
+    let _ = seconds(rows, i, 5)?
+    let _ = col(rows, i, 7)?
+    true
+}
+
+priv fn hermes(mut db: bsqlite.Database, mut partial: bool) -> Vec<Document> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cols = column_names(mut db, "sessions")?
+    let msg = column_names(mut db, "messages")?
+    for key in ["id", "role", "content"] {
+        if !msg.contains(key) { fail .Mismatch }
+    }
+    let select: Vec<str> = ["id", optional_text(cols, "title"), optional_text(cols, "cwd"),
+        "started_at", optional_number(cols, "last_activity_at"), optional_number(cols, "ended_at"),
+        optional_text(cols, "parent_session_id"), optional_text(cols, "end_reason"), optional_text(cols, "model_config"),
+        optional_text(cols, "git_repo_root"), optional_text(cols, "display_name"), "source", optional_number(cols, "hidden")]
+    let rows = db.query("SELECT ${std.text.join(select, ",")} FROM sessions")?
+    check_owners(mut db, rows)?
+    let known = Map.new<str, u64>()
+    let branches = Set.new<u64>()
+    let damaged = Set.new<u64>()
+    for i in 0..rows.len() {
+        if (try hermes_visible(rows, i, mut branches)).ok() is .Some(visible) {
+            if !visible { continue }
+        } else { let _ = damaged.insert(i) }
+        known.insert(col(rows, i, 0)?, i)
+    }
+    let parents = Map.new<u64, u64>()
+    let superseded = Set.new<u64>()
+    for id in known.keys_view() {
+        let .Some(i) = known.lookup(id) else { fail bsqlite.Error.Mismatch }
+        if branches.contains(i) { continue }
+        let .Some(p) = known.lookup(col(rows, i, 6)?) else { continue }
+        if p == i { fail .Constraint }
+        // Quarantine an uncertain compression edge with its damaged endpoint.
+        // Publishing only the tail would overwrite a previously complete chain.
+        let uncertain = damaged.contains(i) || damaged.contains(p)
+        let ended = if uncertain { 0i64 } else { seconds(rows, p, 5)? }
+        if uncertain || (ended > 0 && col(rows, p, 7)? == "compression" && seconds(rows, i, 3)? >= ended) {
+            parents.insert(i, p)
+            let _ = superseded.insert(p)
+        }
+    }
+    // Validate eligible roles before skipping tools, without loading tool output.
+    let sidecar = if msg.contains("display_kind") && msg.contains("api_content") {
+        "CASE WHEN role='user' AND display_kind='steer' THEN api_content ELSE NULL END"
+    } else { "NULL" }
+    let messages = "SELECT role,CASE WHEN role IN ('user','assistant') THEN coalesce(content,'') ELSE NULL END,
+        ${optional_text(msg, "message_uid")},${optional_number(msg, "timestamp")},$sidecar FROM messages WHERE session_id=?"
+    if msg.contains("active") {
+        if msg.contains("compacted") { messages.push(" AND (coalesce(active,1)=1 OR coalesce(compacted,0)=1)") }
+        else { messages.push(" AND coalesce(active,1)=1") }
+    }
+    if msg.contains("_compressed_summary") { messages.push(" AND coalesce(_compressed_summary,0)=0") }
+    if msg.contains("display_kind") { messages.push(" AND coalesce(display_kind,'') IN ('','steer')") }
+    messages.push(" ORDER BY id")
+    let docs: Vec<Document> = []
+    let visited = Set.new<u64>()
+    for id in known.keys_view() {
+        let .Some(i) = known.lookup(id) else { fail bsqlite.Error.Mismatch }
+        if superseded.contains(i) { continue }
+        let chain: Vec<u64> = [i]
+        let current = i
+        let complete = !damaged.contains(i)
+        while parents.lookup(current) is .Some(p) {
+            if chain.len() >= 100 || chain.contains(p) { fail bsqlite.Error.Mismatch }
+            if damaged.contains(p) { complete = false }
+            chain.push(p)
+            current = p
+        }
+        for member in chain { let _ = visited.insert(member) }
+        if !complete { partial = true; continue }
+        let .Some(doc) = (try hermes_session(rows, chain)).ok() else { partial = true; continue }
+        let seen = Map.new<str, u64>()
+        let turns: Vec<Turn> = []
+        for j in 0..chain.len() {
+            let session = col(rows, chain[chain.len() - 1 - j], 0)?
+            let records = db.query_params(messages, [bsqlite.OwnedVal.text(session)])?
+            if (try hermes_turns(mut doc, records, mut seen, mut turns)).is_err() { complete = false; break }
+        }
+        if !complete { partial = true; continue }
+        for turn in turns { add_text(mut doc, turn.text, turn.user) }
+        if doc.has_user { docs.push(move doc) }
+    }
+    // A disconnected compression cycle has no tip to walk from.
+    if visited.len() != known.len() { fail .Constraint }
+    docs
+}

@@ -1,0 +1,95 @@
+namespace fr
+
+priv const COPY_TIMEOUT_NS: u64 = 250_000_000
+
+// Keep Linux selection owners in the foreground. Without a clipboard
+// manager the owner needs to stay alive until the user actually pastes.
+priv fn clipboard_helper(os: std.os.Os, remote: bool, session: str, wayland: bool, x11: bool)
+    -> Option<std.sys.Command> {
+    if remote { return .None }
+    let cmd = std.sys.Command {
+        program: "", args: [], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: COPY_TIMEOUT_NS,
+    }
+    if os is .MacOs {
+        cmd.program = "/usr/bin/pbcopy"
+    } else if os is .Linux && wayland && (session == "" || session == "wayland") {
+        cmd.program = "wl-copy"
+        cmd.args = ["--foreground", "--type", "text/plain;charset=utf-8"]
+    } else if os is .Linux && x11 && (session == "" || session == "x11") {
+        cmd.program = "xclip"
+        cmd.args = ["-selection", "clipboard", "-in", "-quiet"]
+    } else { return .None }
+    .Some(move cmd)
+}
+
+priv fn native_copy(text: str, mut owner: Option<std.sys.IoChild>) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let remote = std.sys.Env.var_non_empty("SSH_CONNECTION").is_some() ||
+        std.sys.Env.var_non_empty("SSH_CLIENT").is_some() || std.sys.Env.var_non_empty("SSH_TTY").is_some()
+    let helper = clipboard_helper(std.os.target(), remote, std.sys.Env.var_non_empty("XDG_SESSION_TYPE") ?? "",
+        std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some(), std.sys.Env.var_non_empty("DISPLAY").is_some())
+    let .Some(cmd) = move helper else { return false }
+    if !cmd.program.starts_with("/") {
+        // which skips relative PATH components, including the current directory.
+        let .Some(path) = std.sys.which(cmd.program, .BinaryOnly) else { return false }
+        cmd.program = move path
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    match (try std.sys.spawn_io(cmd, options)) {
+        .Err(_) => false,
+        .Ok(child) => {
+            if (try child.write_all(text)).is_err() {
+                std.sys.IoChild.abort(move child)
+                return false
+            }
+            child.close_stdin()
+            // Catch startup failures before falling back to OSC 52. pbcopy
+            // exits after transferring the data to the system pasteboard.
+            let serving = std.os.target() is .Linux
+            let status = try child.wait_within(if serving { 30_000_000 } else { COPY_TIMEOUT_NS })
+            if serving && status is .Ok(.None) {
+                stop_child(std.mem.replace(mut owner, .Some(move child)))
+                return true
+            }
+            std.sys.IoChild.abort(move child)
+            status is .Ok(.Some(.Code { code: 0 }))
+        },
+    }
+}
+
+// Reap an owner that has lost the selection. Never re-send old clipboard
+// contents after a later selection change.
+priv fn poll_clipboard(mut owner: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    match owner.take() {
+        .None => true,
+        .Some(child) => {
+            let status = try child.try_wait()
+            if status is .Ok(.None) {
+                stop_child(std.mem.replace(mut owner, .Some(move child)))
+                return true
+            }
+            std.sys.IoChild.abort(move child)
+            status is .Ok(.Some(.Code { code: 0 }))
+        },
+    }
+}
+
+priv fn osc52(text: str) -> str {
+    let encoded = std.enc.base64_str(text, .Standard)
+    "\x1b]52;c;$encoded\x07"
+}
+
+priv fn copy_command(mut host: terminal.Host, mut owner: Option<std.sys.IoChild>, item: Summary) -> str
+    needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if item.resume_command.is_empty() { return "No resume command available for selected session" }
+    if !valid_destination(item.agent, item.id, item.directory) { return "Invalid session ID or directory" }
+    let text = command_text(item)
+    stop_child(owner.take())
+    if native_copy(text, mut owner) {
+        return if owner.is_some() { "Copy requested: $text" } else { "copied: $text" }
+    }
+    // OSC 52 has no acknowledgement.
+    if host.write(osc52(text)) { return "Copy requested: $text" }
+    "clipboard unavailable: $text"
+}

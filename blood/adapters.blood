@@ -1,0 +1,406 @@
+namespace fr
+
+fn parent_of(path: str) -> str { (try std.path.parent(path)).ok() ?? "" }
+fn leaf(path: str) -> str { (try std.path.file_name(path)).ok() ?? "" }
+fn source_text(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(s) = (try std.sys.Fs.read_text(path)).ok() else { fail bsqlite.Error.Io }
+    s
+}
+fn source_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let s = source_text(path)?
+    let .Some(value) = (try std.json.Value.parse(s)).ok() else { fail bsqlite.Error.Mismatch }
+    value
+}
+fn exists(path: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(ok) = (try std.sys.Fs.exists(path)).ok() else { fail bsqlite.Error.Io }
+    ok
+}
+fn flag(obj: std.json.Value, key: str) -> bool {
+    let .Some(value) = obj.get_view(key) else { return false }
+    value.as_bool() ?? false
+}
+fn nested(obj: std.json.Value, key: str, name: str) -> str {
+    let .Some(child) = obj.get_view(key) else { return "" }
+    field(child, name)
+}
+fn decode_path(raw: str) -> str {
+    let out = ""
+    try { std.url.decode_component(raw, mut out)? } catch { std.Malformed { .. } => return "" }
+    if out.starts_with("/") { out } else { "" }
+}
+
+// An empty root follows the invalid-override path in desired_sources. Only
+// absent settings or an omitted sessionDir select the workspace layout.
+priv fn pi_root(dir: str, home: str) -> str needs { std.sys.Fs } {
+    let file = "$dir/settings.json"
+    let st = std.sys.Fs.lstat(file) catch {
+        e => {
+            if e.kind is .NotFound { return "$dir/sessions" }
+            return ""
+        }
+    }
+    // Both Fs.stat and Fs.lstat describe the link itself. Resolve linked
+    // settings explicitly, keeping a dangling link distinct from absence.
+    let target = if st.kind is .Symlink {
+        let .Some(path) = (try std.sys.Fs.resolve(file)).ok() else { return "" }
+        let .Some(dest) = (try std.sys.Fs.lstat(path)).ok() else { return "" }
+        if !(dest.kind is .File) { return "" }
+        path
+    } else {
+        if !(st.kind is .File) { return "" }
+        file
+    }
+    let .Some(settings) = (try source_json(target)).ok() else { return "" }
+    let .Object { keys, values } = settings else { return "" }
+    let root = ""
+    for i in 0..keys.len() {
+        if keys.get(i) != "sessionDir" { continue }
+        let .Some(path) = values.get(i).as_str() else { return "" }
+        if !root.is_empty() || path.trim().is_empty() || path.contains("\x00") { return "" }
+        root = "${expand_home(path, home)}/."
+    }
+    if root.is_empty() { "$dir/sessions" } else { root }
+}
+
+fn agent_root(agent: str, home: str, data: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if agent == "pi" {
+        // The checkpoint records a path per agent. A final /. identifies a flat
+        // store even if the override points at the default sessions directory.
+        // Switching layouts then uses the existing complete-root replacement rule.
+        if store_override("PI_CODING_AGENT_SESSION_DIR", home) is .Some(path) { return "$path/." }
+        let dir = store_override("PI_CODING_AGENT_DIR", home) ?? "$home/.pi/agent"
+        return pi_root(dir, home)
+    }
+    if agent == "copilot-vscode" { return vscode_user_dir(home, std.os.target_os() == 1u8) }
+    if agent == "cursor" { return "$home/.cursor/chats" }
+    if agent == "antigravity" { return "$home/.gemini/antigravity-cli" }
+    if agent == "fx" { return "${xdg("FX_HOME", "$home/.fx")}/sessions" }
+    let key = if agent == "copilot-cli" { "COPILOT_HOME" } else if agent == "crush" { "CRUSH_GLOBAL_DATA" }
+        else if agent == "kimi" { "KIMI_CODE_HOME" } else if agent == "hermes" { "HERMES_HOME" }
+        else if agent == "grok" { "GROK_HOME" } else { "VIBE_HOME" }
+    let base = if agent == "copilot-cli" { "$home/.copilot" } else if agent == "kimi" { "$home/.kimi-code" }
+        else if agent == "crush" { "$data/crush" } else { "$home/.$agent" }
+    let root = store_override(key, home) ?? base
+    if agent == "crush" { return "$root/projects.json" }
+    if agent == "hermes" { return "$root/state.db" }
+    if agent == "copilot-cli" { return "$root/session-state" }
+    if agent == "vibe" { return "$root/logs/session" }
+    "$root/sessions"
+}
+
+// Each adapter has a bounded layout. In particular never traverse the rest
+// of the VS Code workspace storage or a session's arbitrary attachments.
+priv fn descend(agent: str, depth: u64, name: str) -> bool {
+    if name == "subagents" { return false }
+    if agent == "copilot-vscode" {
+        if depth == 0 { return name == "workspaceStorage" }
+        return depth == 1 || (depth == 2 && name == "chatSessions")
+    }
+    if agent == "fx" { return depth == 0 && !name.starts_with(".") }
+    if agent == "vibe" { return (depth == 0 && (name.starts_with("session_") || name == "unified")) || depth == 1 }
+    if agent == "pi" || agent == "copilot-cli" { return depth == 0 }
+    if agent == "kimi" { return depth < 2 || (depth == 2 && name == "session-meta") }
+    depth < 2
+}
+
+priv fn candidate(agent: str, dir: str, name: str) -> bool {
+    if agent == "pi" || agent == "copilot-cli" { return name.ends_with(".jsonl") }
+    if agent == "fx" { return name == "events.jsonl" }
+    if agent == "kimi" { return name == "state.json" }
+    if agent == "grok" { return name == "updates.jsonl" }
+    if agent == "vibe" { return name == "messages.jsonl" || name == "CURRENT" }
+    (dir.ends_with("/chatSessions") || dir.ends_with("/emptyWindowChatSessions")) &&
+        (name.ends_with(".json") || name.ends_with(".jsonl"))
+}
+
+fn signature(path: str, include_change: bool = false) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Check the entry itself. A broken symlink must not look like a
+    // deliberately removed database or sidecar.
+    let st = std.sys.Fs.lstat(path) catch {
+        e => {
+            if e.kind is .NotFound { return "-" }
+            fail bsqlite.Error.Io
+        }
+    }
+    if !(st.kind is .File) { fail bsqlite.Error.Io }
+    if include_change { return "${st.modified.ns}:${st.len}:${st.changed.ns}" }
+    "${st.modified.ns}:${st.len}"
+}
+
+// Discovery owns the marker map. Workers borrow only the resulting input
+// list and never mutate the index, the map or another worker's documents.
+priv struct FileEdit {
+    path: str
+    meta: str
+    stat: std.sys.Stat
+    marker: str
+    old: Option<str>
+}
+
+priv struct FileScan {
+    edits: Vec<FileEdit> = []
+    dirs: Vec<ScannedDir> = []
+    kimi: str = ""
+    rebuild: bool = false
+}
+
+priv fn file_marker(agent: str, dir: str, meta: str, st: std.sys.Stat, kimi: str)
+    -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let marker = "${st.modified.ns}:${st.len}"
+    if meta != "" && agent != "kimi" { marker.push("/${signature(meta)?}") }
+    if agent == "fx" { marker.push(signature("$dir/display.json")?) }
+    if agent == "kimi" { marker.push("/${signature("$meta/agents/main/wire.jsonl")?}/$kimi") }
+    marker
+}
+
+priv fn walk_agent(mut scan: FileScan, agent: str, dir: str, depth: u64,
+                   mut pending: Map<str, str>, mut changes: Vec<Change>, root: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let before = directory_stat(dir, root)?
+    if !(before.kind is .Dir) { fail .Io }
+    let .Some(list) = (try std.sys.Fs.list_lossless(dir)).ok() else { fail bsqlite.Error.Io }
+    if !list.invalid.is_empty() { fail bsqlite.Error.Io }
+    list.entries.sort_by { a, b => a.name.cmp(b.name) }
+    let meta = if agent == "fx" { "$dir/session.json" } else if agent == "grok" { "$dir/summary.json" }
+        else if agent == "copilot-cli" { "$dir/workspace.yaml" }
+        else if agent == "kimi" { if depth == 3 { parent_of(dir) } else { dir.clone() } }
+        else if agent == "vibe" { "$dir/meta.json" }
+        else if agent == "copilot-vscode" { "${parent_of(dir)}/workspace.json" } else { "" }
+    for file in list.entries {
+        let name = file.name
+        let path = "$dir/$name"
+        if !(file.kind is .File) && pending.contains(path) { fail bsqlite.Error.Io }
+        if !(file.kind is .Dir) && !(file.kind is .File) && descend(agent, depth, name) { fail bsqlite.Error.Io }
+        if file.kind is .Dir {
+            if descend(agent, depth, name) { walk_agent(mut scan, agent, path, depth + 1, mut pending, mut changes, false)? }
+            continue
+        }
+        if !candidate(agent, dir, name) { continue }
+        if agent == "pi" && depth != 1 { continue }
+        if agent == "vibe" && ((name == "CURRENT" && depth != 2) ||
+            (name == "messages.jsonl" && (depth != 1 || !leaf(dir).starts_with("session_")))) { continue }
+        if agent == "kimi" && depth < 2 { continue }
+        if agent == "kimi" && depth == 3 && signature("${parent_of(dir)}/state.json")? != "-" { continue }
+        if !(file.kind is .File) { fail bsqlite.Error.Io }
+        if agent == "copilot-vscode" && name.ends_with(".json") && signature("${path}l")? != "-" { continue }
+        // A flat <id>.jsonl has its own <id>/workspace.yaml.
+        if agent == "copilot-cli" && depth == 0 {
+            let stem = prefix(name, name.len - 6)
+            if !plain_name(stem) { fail .Mismatch }
+            meta = "$dir/$stem/workspace.yaml"
+        }
+        let old = pending.remove(path)
+        let st = std.sys.Fs.lstat(path) catch { _ => fail .Io }
+        if !(st.kind is .File) { fail .Io }
+        let marker = file_marker(agent, dir, meta, st, scan.kimi)?
+        if agent == "copilot-cli" && exists("$dir/.detached")? {
+            if old.is_some() { changes.push(Change { path, marker, docs: [] }) }
+            continue
+        }
+        if name != "CURRENT" && old is .Some(previous) && previous == marker { continue }
+        scan.edits.push(FileEdit { path: move path, meta: meta.clone(), stat: st, marker: move marker, old: move old })
+    }
+    scan.dirs.push(ScannedDir { path: dir.clone(), before, root })
+}
+
+// A new Vibe generation can start without a journal. With the same
+// generation, manifest and projection, losing a nonempty journal would
+// silently roll the conversation back to the base snapshot. The previous
+// marker starts with the CURRENT and meta.json signatures, then the token.
+priv fn requires_journal(previous: str, token: str) -> bool {
+    let old = previous.split("/")
+    let now = token.split("/")
+    old.len() >= 7 && now.len() >= 5 && old[2] == now[0] && old[3] == now[1] && old[5] == now[3] &&
+        old[6] != "-" && !old[6].ends_with(":0")
+}
+
+priv fn current_vibe(previous: str, marker: str) -> bool {
+    previous.starts_with(VIBE_VERSION) && previous[VIBE_VERSION.len()..previous.len()] == marker
+}
+
+// Limit how much scratch survives from one session to the next. The JSON
+// tape can grow independently of the journal, e.g. for a pooled snapshot.
+priv const FILE_BUFFER_LIMIT: u64 = 4_194_304
+
+priv struct FileBuffers {
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    json: std.json.Doc = std.json.Doc.new()
+    large_json: bool = false
+}
+
+priv fn oversized_buffers(buffers: FileBuffers) -> bool {
+    buffers.large_json || buffers.input.cap() > FILE_BUFFER_LIMIT
+}
+
+priv fn read_edit(agent: str, edit: FileEdit, kimi: str, rebuild: bool, mut buffers: FileBuffers) -> Option<Change>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dir = parent_of(edit.path)
+    let marker = edit.marker.clone()
+    let docs: Vec<Document> = []
+    if agent == "vibe" && edit.path.ends_with("/CURRENT") {
+        let files = vibe_files(dir, edit.stat, mut buffers)?
+        let token = vibe_marker(files)?
+        marker.push("/$token")
+        let required = false
+        if edit.old is .Some(old) {
+            if !rebuild && current_vibe(old, marker) { return .None }
+            required = requires_journal(old, token)
+        }
+        let doc = Document { agent: "vibe", stamp: edit.stat.modified.ns }
+        if vibe_snapshot(mut doc, dir, files, required, mut buffers)? {
+            if doc.title.trim_view() == "" { doc.title = "Vibe session" }
+            docs.push(move doc)
+        }
+        if signature("${files.base}/manifest.json")? != files.manifest || vibe_marker(files)? != token { fail .Mismatch }
+    } else if agent == "pi" {
+        if pi_document(edit.path, edit.stat.modified.ns, mut buffers.input)? is .Some(doc) { docs.push(move doc) }
+    } else if read_document(agent, edit.path, edit.meta, edit.stat.modified.ns)? is .Some(doc) {
+        docs.push(move doc)
+    }
+    let after = std.sys.Fs.lstat(edit.path) catch { _ => fail .Io }
+    if !same_regular(edit.stat, after) || after.changed.ns != edit.stat.changed.ns ||
+       file_marker(agent, dir, edit.meta, after, kimi)? != edit.marker { fail .Mismatch }
+    if docs.is_empty() && edit.old.is_none() { return .None }
+    .Some(Change { path: edit.path.clone(), marker: move marker, docs: move docs })
+}
+
+// Kimi Code's global fallback is append-only. A later valid mapping for
+// the same directory wins. Never override an explicit session directory.
+priv fn kimi_directories(mut changes: Vec<Change>, path: str, marker: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if marker == "-" { return }
+    let dirs = Map.new<str, str>()
+    let loaded = false
+    for change in mut changes {
+        for doc in mut change.docs {
+            if doc.directory != "" { continue }
+            if !loaded {
+                let text = title_text(path, marker)?
+                for line in text.lines_views() {
+                    let .Some(row) = (try parse_row(line)).ok() else { continue }
+                    let dir = field(row, "sessionDir")
+                    let work = field(row, "workDir")
+                    if !dir.starts_with("/") || !work.starts_with("/") || field(row, "sessionId") != leaf(dir) { continue }
+                    dirs.insert(move dir, move work)
+                }
+                loaded = true
+            }
+            let dir = parent_of(change.path)
+            if leaf(dir) == "session-meta" { dir = parent_of(dir) }
+            if dirs.lookup(dir) is .Some(work) { doc.directory = move work }
+        }
+    }
+}
+
+// Limit the number of concurrent decoders, even on a large host. Keep
+// single-file work on the caller and join in deterministic discovery order.
+priv fn parse_edits(agent: str, scan: FileScan, mut changes: Vec<Change>, mut incomplete: bool)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let n = scan.edits.len()
+    if n == 0 { return }
+    let tile = if n < 4 { n } else { (n + 5) / 6 }
+    // Give each work-stealing chunk its own scratch space. Slots keep the
+    // same discovery order regardless of which worker parses a file.
+    let results = Vec.filled<Result<Option<Change>, bsqlite.Error>>(n, .Ok(.None))
+    let slots = results.slice_mut(0, n)
+    std.tasks.par_for_chunks_mut<Result<Option<Change>, bsqlite.Error>>(mut slots, tile) { group, mut part =>
+        let buffers = FileBuffers {}
+        for i in 0..part.len() {
+            if oversized_buffers(buffers) { buffers = FileBuffers {} }
+            part[i] = try read_edit(agent, scan.edits[group * tile + i], scan.kimi, scan.rebuild, mut buffers)
+        }
+    }
+    let unreadable = 0u64
+    for result in move results {
+        match move result {
+            .Ok(.Some(change)) => changes.push(move change),
+            .Ok(.None) => (),
+            .Err(.Mismatch) => { incomplete = true },
+            .Err(.Io) => { incomplete = true; unreadable += 1 },
+            .Err(e) => fail e,
+        }
+    }
+    if unreadable == n { fail .Io }
+    if agent == "vibe" {
+        for edit in scan.edits {
+            if edit.path.ends_with("/CURRENT") && signature(edit.path)? != "${edit.stat.modified.ns}:${edit.stat.len}" { fail .Io }
+        }
+    }
+}
+
+priv fn scan_agent(mut changes: Vec<Change>, agent: str, root: str, mut pending: Map<str, str>, mut incomplete: bool, rebuild: bool)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    if agent == "hermes" {
+        database_change(mut changes, agent, root, "", mut pending)?
+        if !changes.is_empty() && changes[0].marker.is_empty() {
+            if rebuild { fail .Mismatch }
+            incomplete = true
+        }
+        return
+    }
+    if agent == "cursor" { cursor_chats(mut changes, root, mut pending, mut incomplete, rebuild)?; return }
+    if agent == "antigravity" { scan_agy(mut changes, root, mut pending, mut incomplete, rebuild)?; return }
+    if agent == "crush" {
+        let config = source_json(root)?
+        let .Some(projects) = config.get_view("projects") else { fail bsqlite.Error.Mismatch }
+        if !projects.is_array() { fail bsqlite.Error.Mismatch }
+        let readable = false
+        let failed = false
+        for i in 0..projects.len() {
+            let .Some(item) = projects.at_view(i) else { fail bsqlite.Error.Mismatch }
+            let dir = field(item, "data_dir")
+            if !dir.starts_with("/") { fail bsqlite.Error.Mismatch }
+            let path = "$dir/crush.db"
+            // The registry can outlive a project database. Keep a listed
+            // project's old rows until it returns or leaves the registry.
+            let .Some(mark) = (try signature(path)).ok() else {
+                // Still registered: no other project can claim its IDs.
+                let _ = pending.remove(path)
+                failed = true
+                incomplete = true
+                continue
+            }
+            if mark == "-" {
+                if pending.remove(path).is_some() { incomplete = true }
+                continue
+            }
+            // database_change publishes a Change only after reading all rows.
+            // A broken sibling must neither imply deletions nor block updates.
+            let before = changes.len()
+            if (try database_change(mut changes, agent, path, field(item, "path"), mut pending)).is_err() {
+                failed = true
+                incomplete = true
+                continue
+            }
+            if changes.len() != before && changes[before].marker.is_empty() { incomplete = true }
+            readable = true
+        }
+        if rebuild && incomplete { fail .Mismatch }
+        if failed && !readable { fail .Io }
+        if incomplete {
+            // An ID missing from a readable database might have moved to
+            // an unavailable one. Publish healthy rows and retry the whole
+            // database before inferring any deletions, as for OpenCode.
+            for change in mut changes {
+                change.marker = ""
+                pending.insert_str_view(change.path, "")
+            }
+        }
+        return
+    }
+    let scan = FileScan { rebuild }
+    let index = "${parent_of(root)}/session_index.jsonl"
+    if agent == "kimi" { scan.kimi = signature(index)? }
+    if agent == "copilot-vscode" {
+        let empty = "$root/globalStorage/emptyWindowChatSessions"
+        if exists(empty)? { walk_agent(mut scan, agent, empty, 3, mut pending, mut changes, false)? }
+    }
+    // A flat Pi store starts at the transcript level and never descends.
+    let depth = if agent == "pi" && root.ends_with("/.") { 1u64 } else { 0u64 }
+    walk_agent(mut scan, agent, root, depth, mut pending, mut changes, true)?
+    parse_edits(agent, scan, mut changes, mut incomplete)?
+    if agent == "kimi" {
+        kimi_directories(mut changes, index, scan.kimi)?
+        if signature(index)? != scan.kimi { fail .Io }
+    }
+    check_directories(scan.dirs)?
+}
