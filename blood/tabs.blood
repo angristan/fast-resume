@@ -1,0 +1,176 @@
+namespace fr
+
+priv struct AgentTab {
+    name: str
+    badge: str
+    count: u64 = 0
+    suffix: str = ""
+}
+
+priv fn compact_count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 10000 {
+        let tenths = (n + 50) / 100
+        if tenths % 10 == 0 { return "${tenths / 10}k" }
+        return "${tenths / 10}.${tenths % 10}k"
+    }
+    if n < 1000000 { return "${(n + 500) / 1000}k" }
+    "${n / 1000000 + (n % 1000000 + 500000) / 1000000}m"
+}
+
+priv fn agent_tabs(sessions: Sessions) -> Vec<AgentTab> {
+    let tabs: Vec<AgentTab> = [AgentTab { name: "All", badge: "All" }]
+    let total = 0u64
+    for name in agent_names() {
+        if !visible_agent(sessions, name) { continue }
+        let q = tallyho.Query { tags: [tallyho.Field { name: "agent", value: name.clone() }] }
+        let count = tallyho.count(sessions.index, q) ?? 0
+        if count == 0 { continue }
+        total += count
+        tabs.push(AgentTab { name: name.clone(), badge: agent_badge(name), count, suffix: " · ${compact_count(count)}" })
+    }
+    tabs[0].count = total
+    move tabs
+}
+
+priv fn agent_badge(agent: str) -> str {
+    if agent == "copilot-cli" { return "copilot" }
+    if agent == "copilot-vscode" { return "vscode" }
+    if agent == "antigravity" { return "agy" }
+    agent.clone()
+}
+
+priv fn active_agents(state: Picker) -> Vec<str> {
+    let agents = parse_filters(state.query).agents
+    if agents.is_empty() && state.initial is .Some(name) { agents.push(name.clone()) }
+    move agents
+}
+
+// A single valid inclusion controls both the header count and Tab.
+// A known agent without sessions has no tab and a count of zero.
+priv fn active_tab(state: Picker) -> Option<u64> {
+    if state.tabs.is_empty() { return .None }
+    let agents = active_agents(state)
+    if agents.is_empty() { return .Some(0) }
+    let known = agent_names()
+    let selected = ""
+    for name in move agents {
+        if name.starts_with("!") { return .Some(0) }
+        if !known.contains(name) || selected == name { continue }
+        if !selected.is_empty() { return .Some(0) }
+        selected = move name
+    }
+    if selected.is_empty() { return .Some(0) }
+    for i in 1..state.tabs.len() { if state.tabs[i].name == selected { return .Some(i) } }
+    .None
+}
+
+priv fn choose_agent(mut state: Picker, name: str) {
+    state.initial = .None
+    state.ranked_query = .None
+    let parts: Vec<str> = []
+    let tokens = filter_tokens(state.query)
+    for word in move tokens {
+        if !word.starts_with("agent:") && !word.starts_with("-agent:") { parts.push(move word) }
+    }
+    if name != "All" {
+        // Appending inside an unfinished phrase would turn the filter into text.
+        let candidate = std.text.join(parts, " ")
+        if parse_filters("$candidate agent:$name").agents.is_empty() {
+            state.query = "agent:$name $candidate"
+            state.cursor = state.query.len()
+            return
+        }
+        parts.push("agent:$name")
+    }
+    state.query = std.text.join(parts, " ")
+    state.cursor = state.query.len()
+}
+
+@derive(Copy)
+priv struct TabArea {
+    index: u64
+    x: u64
+    end: u64
+    chosen: bool
+    icon: bool
+    label: bool
+    count: bool
+}
+
+priv fn tab_area(tab: AgentTab, index: u64, x: u64, chosen: bool, art: bool, mode: u64) -> TabArea {
+    let icon = index > 0 && art && mode != 2
+    let label = !icon || mode < 3
+    let count = index > 0 && mode == 0
+    let end = x + (if icon { 5u64 } else { 3u64 })
+    if label { end += tab.badge.len() }
+    if count { end += tab.suffix.str_width() }
+    TabArea { index, x, end, chosen, icon, label, count }
+}
+
+// Fit all agents first, dropping counts, then images, then switching to
+// image-only tabs. If that still overflows, keep the active tab in view.
+priv fn tab_layout(tabs: Vec<AgentTab>, filters: Vec<str>, width: u64, art: bool) -> Vec<TabArea> {
+    let areas: Vec<TabArea> = []
+    if tabs.is_empty() { return areas }
+    let anchor = 1u64
+    let chosen = false
+    for mode in 0..4 {
+        areas.clear()
+        let x = 0u64
+        for i in 0..tabs.len() {
+            let on = if i == 0 { filters.is_empty() } else { filters.contains(tabs[i].name) }
+            if i > 0 && on && !chosen { anchor = i; chosen = true }
+            let area = tab_area(tabs[i], i, x, on, art, mode)
+            areas.push(area)
+            x = area.end
+        }
+        if x <= width || areas.len() == 1 { return move areas }
+    }
+    let all = areas[0]
+    let window: Vec<TabArea> = []
+    let x = 0u64
+    if !chosen || all.end + areas[anchor].end - areas[anchor].x <= width {
+        x = all.end
+        window.push(all)
+    }
+    let start = anchor
+    while start > 1 && x + areas[anchor].end - areas[start - 1].x <= width { start -= 1 }
+    for i in start..areas.len() {
+        let a = areas[i]
+        a.end = x + a.end - a.x
+        a.x = x
+        if a.end > width { break }
+        window.push(a)
+        x = a.end
+    }
+    move window
+}
+
+priv fn tab_at(areas: Vec<TabArea>, x: u64, y: u64) -> Option<u64> {
+    if y == 4 {
+        for area in areas { if x >= area.x && x < area.end { return .Some(area.index) } }
+    }
+    .None
+}
+
+priv fn draw_tabs(mut grid: terminal.Grid, state: Picker, theme: Palette, mut logos: Vec<Logo>) {
+    let hover = tab_at(state.areas, state.mouse_x, state.mouse_y)
+    for a in state.areas {
+        let tab = state.tabs[a.index]
+        let tint = a.chosen || (hover is .Some(i) && i == a.index)
+        let bg: terminal.Color = if tint { theme.filter_selected_bg } else { .Default }
+        let color = if a.index == 0 { theme.foreground } else { badge_color(tab.badge, state.light) }
+        let pen = terminal.style_full(color, bg, if a.chosen { terminal.ATTR_BOLD } else { terminal.ATTR_NONE })
+        if tint { line(mut grid, a.x, 4, a.end - a.x, std.text.repeat(" ", a.end - a.x), pen) }
+        if a.chosen { line(mut grid, a.x, 4, 1, "▌", pen) }
+        if a.icon { logos.push(Logo { agent: tab.name.clone(), x: a.x + 1, y: 4 }) }
+        if !a.label { continue }
+        let x = a.x + (if a.icon { 4u64 } else { 1u64 })
+        line(mut grid, x, 4, tab.badge.len(), tab.badge, pen)
+        if a.count {
+            let style = terminal.style_full(if tint { theme.secondary } else { theme.muted }, bg, terminal.ATTR_NONE)
+            line(mut grid, x + tab.badge.len(), 4, tab.suffix.str_width(), tab.suffix, style)
+        }
+    }
+}

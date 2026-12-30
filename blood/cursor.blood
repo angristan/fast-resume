@@ -1,0 +1,106 @@
+namespace fr
+
+// Cursor uses the lowercase MD5 of an absolute path as a directory name.
+fn cursor_key(path: str) -> str { std.enc.hex_str(std.crypto.md5(path)) }
+
+priv fn cursor_chats(mut changes: Vec<Change>, root: str, mut pending: Map<str, str>, mut incomplete: bool, rebuild: bool)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let projects = "${parent_of(root)}/projects"
+    let paths = Map.new<str, str>()
+    for project in children(projects, "")? {
+        let log = "$projects/$project/worker.log"
+        if signature(log)? == "-" { continue }
+        let text = source_text(log)?
+        for line in text.lines() {
+            if (try line.find("workspacePath=")).ok() is .Some(i) {
+                let path = tail(line, i + 14).trim()
+                if path.starts_with("/") { paths.insert(cursor_key(path), move path) }
+            }
+        }
+    }
+    let failed = false
+    let readable = false
+    for workspace in children(root, "")? {
+        let dir = paths.lookup(workspace) ?? decode_path(workspace)
+        for id in children("$root/$workspace", "")? {
+            let path = "$root/$workspace/$id/store.db"
+            if (try signature(path)).ok() is .Some(mark) && mark == "-" { continue }
+            if (try database_change(mut changes, "cursor", path, dir, mut pending)).is_err() {
+                if rebuild { fail .Mismatch }
+                incomplete = true
+                failed = true
+                continue
+            }
+            readable = true
+        }
+    }
+    if failed && !readable { fail .Mismatch }
+}
+
+fn cursor_json(raw: str) -> Option<std.json.Value> {
+    let text = raw.trim()
+    if !text.contains("{") && text.len >= 2 && text.len % 2 == 0 &&
+        (try std.enc.hex_decode_vec(text)).ok() is .Some(bytes) {
+        text = (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? ""
+    }
+    if (try text.find("{")).ok() is .Some(start) && (try text.rfind("}")).ok() is .Some(end) && end > start {
+        return (try std.json.Value.parse(text[start..end + 1])).ok()
+    }
+    .None
+}
+
+priv fn tag_text(raw: str, name: str, keep: bool) -> str {
+    let open = "<$name>"
+    let close = "</$name>"
+    let pos = 0u64
+    let out = ""
+    while pos < raw.len {
+        let .Some(start) = (try raw.find_from(open, pos)).ok() else { break }
+        let body = start + open.len
+        let .Some(end) = (try raw.find_from(close, body)).ok() else { break }
+        if keep {
+            if out != "" { out.push("\n\n") }
+            out.push(raw[body..end].trim())
+        } else { out.push(raw[pos..start]) }
+        pos = end + close.len
+    }
+    if !keep { out.push(raw[pos..raw.len]) }
+    if keep && out == "" { return raw.trim() }
+    out.trim()
+}
+
+fn cursor_user(mut doc: Document, workspace: str, raw: str) {
+    if doc.directory == "" {
+        for line in raw.lines() {
+            let text = line.trim()
+            if !text.starts_with("Workspace Path:") { continue }
+            let path = tail(text, 15).trim()
+            if path.starts_with("/") && cursor_key(path) == workspace { doc.directory = move path; break }
+        }
+    }
+    let text = tag_text(tag_text(raw, "user_info", false), "timestamp", false)
+    add_text(mut doc, tag_text(text, "user_query", true), true)
+}
+
+fn cursor_record(mut doc: Document, workspace: str, row: std.json.Value, depth: u64, mut latest: i64) fails { bsqlite.Error } {
+    if depth > 64 { fail bsqlite.Error.Mismatch }
+    if flag(row, "isRunEverything") || field(row, "approvalMode") != "" { cursor_meta(mut doc, row) }
+    for key in ["messages", "conversation"] {
+        if row.get_view(key) is .Some(items) && items.is_array() {
+            for i in 0..items.len() {
+                if items.at_view(i) is .Some(child) { cursor_record(mut doc, workspace, child, depth + 1, mut latest)? }
+            }
+        }
+    }
+    let role = adapter_tag(row, "role")?
+    let num: Option<i64> = if row.get_view("type") is .Some(t) { t.as_i64() } else { .None }
+    let kind = if num.is_some() { "" } else { adapter_tag(row, "type")? }
+    let user = role == "user" || (role == "" && (kind == "user" || (num ?? 0) == 1))
+    if !user && role != "assistant" && !(role == "" && (kind == "ai" || kind == "assistant" || (num ?? 0) == 2)) { return }
+    let text = message_text(row, "text")?
+    if text == "" { text = read_parts(row, false, true)? }
+    if text.trim() == "" { return }
+    latest = std.num.max<i64>(latest, grok_time(row, "timestamp") ?? 0)
+    if user { cursor_user(mut doc, workspace, text) }
+    else { add_text(mut doc, text.trim(), false) }
+}

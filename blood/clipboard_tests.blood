@@ -1,0 +1,30 @@
+namespace fr
+
+test "clipboard helpers stay local to the graphical session" {
+    assert clipboard_helper(.MacOs, true, "", false, false).is_none()
+    assert clipboard_helper(.Linux, true, "x11", false, true).is_none()
+    assert clipboard_helper(.Linux, false, "", false, false).is_none()
+    assert clipboard_helper(.Linux, false, "tty", true, true).is_none()
+    assert clipboard_helper(.Linux, false, "wayland", false, true).is_none()
+    assert clipboard_helper(.Linux, false, "x11", true, false).is_none()
+    let mac = clipboard_helper(.MacOs, false, "", false, false)
+    assert mac is .Some(cmd) && cmd.program == "/usr/bin/pbcopy" && cmd.args.is_empty()
+}
+
+test "Linux clipboard owners allow repeated pastes and bound writes" {
+    let wl = clipboard_helper(.Linux, false, "", true, true)
+    assert wl is .Some(w) && w.program == "wl-copy" && w.args.contains("--foreground") &&
+        !w.args.contains("--paste-once") && w.timeout_ns > 0 && w.timeout_ns < 1_000_000_000
+    let x = clipboard_helper(.Linux, false, "x11", true, true)
+    assert x is .Some(c) && c.program == "xclip" && c.args.contains("-quiet") &&
+        !c.args.contains("-loops") && c.timeout_ns > 0 && c.timeout_ns < 1_000_000_000
+}
+
+test "OSC 52 carries exactly the quoted resume command including directory and approval" {
+    let item = Summary { agent: "claude", id: "a'b", directory: "/one two", title: "", timestamp: "",
+        message_count: 0, resume_command: command("claude", "a'b", "/one two", true) }
+    let expected = "cd -- '/one two' && 'claude' '--dangerously-skip-permissions' '--resume' 'a'\\''b'"
+    assert command_text(item) == expected
+    let payload = std.enc.base64_str(expected, .Standard)
+    assert osc52(command_text(item)) == "\x1b]52;c;$payload\x07"
+}

@@ -1,0 +1,111 @@
+namespace fr
+
+priv fn pi_fixture(text: str) -> Option<Document> needs { std.sys.Env, std.sys.Fs } fails { bsqlite.Error } {
+    let temp = std.r#test.TempDir.with_prefix("fr-pi") catch { _ => fail .Io }
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = std.r#test.TempDir.join(temp, "date_fallback.jsonl") catch { _ => fail .Io }
+    std.sys.write_text(path, text) catch { _ => fail .Io }
+    let buffer = std.bytes.Bytes.new()
+    pi_document(path, 7, mut buffer)?
+}
+
+test "Pi recovers middle damage, keeps all typed blocks and clears a rename" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = std.text.join([
+            r#"{"type":"session","cwd":"/repo","id":"original","timestamp":"2026-01-01T00:00:00Z"}"#,
+            r#"{"type":"session_info","name":"old"}"#,
+            r#"{"type":"message","message":{"content":[{"type":"image","data":"hidden"},{"text":"first","type":"text"},{"type":"text","text":"second"}],"role":"user","timestamp":3000}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","details":[1,]}}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","arguments":{"text":"hidden"}},{"type":"text","text":"reply"}]},"timestamp":"1970-01-01T00:00:02Z"}"#,
+            r#"{"type":"session_info","name":"  "}"#
+        ], "\r\n")
+        let .Some(doc) = pi_fixture(data)? else { fail bsqlite.Error.Mismatch }
+        assert doc.id == "original" && doc.directory == "/repo"
+        assert doc.title == "first" && doc.turns == 1 && doc.has_user
+        assert doc.body == "» first\n» second\n  reply\n"
+        assert doc.messages.len() == 3 && doc.stamp == 3000000000
+    }
+}
+
+test "Pi retains suspicious or torn input and accepts clean nonqualifying transcripts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let header = r#"{"type":"session","id":"p"}"#
+        let tool = r#"{"type":"message","message":{"content":{},"details":[1,true],"role":"toolResult"}}"#
+        assert pi_fixture(header)?.is_none()
+        assert pi_fixture(tool)?.is_none()
+        let prompt = r#"{"type":"message","message":{"role":"user","content":"question"}}"#
+        for line in [
+            "", "  \n", "{", "{}", r#"{"type":"unknown"}"#, "$prompt\n{\n \n", "{\n$tool",
+            "$prompt\n$tool trailing", "$prompt\n{\"type\":null}\n$prompt",
+            r#"{"type":"message","message":{"role":null}}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":123}}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":false}]}}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":1}]}}"#
+        ] {
+            assert (try pi_fixture(line)) is .Err(.Mismatch)
+        }
+    }
+}
+
+test "Pi streams long ignored rows and indexes only visible extensions and summaries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let data = "{\"type\":\"message\",\"message\":{\"content\":\""
+        for _ in 0..9000 { data.push("hiddenhiddenhiddenhiddenhiddenhidden") }
+        data.push("\",\"role\":\"toolResult\"}}\n")
+        data.push(std.text.join([
+            r#"{"type":"message","message":{"role":"custom","display":false,"content":"hidden"}}"#,
+            r#"{"type":"message","message":{"role":"hookMessage","display":true,"content":"visible"}}"#,
+            r#"{"type":"custom_message","display":true,"content":[{"type":"text","text":"extension"}]}"#,
+            r#"{"type":"compaction","summary":"summary"}"#,
+            r#"{"type":"branch_summary","summary":"branch"}"#,
+            r#"{"type":"session_info","name":"  kept  "}"#
+        ], "\n"))
+        let .Some(doc) = pi_fixture(data)? else { fail bsqlite.Error.Mismatch }
+        assert doc.body == "  visible\n  extension\n  summary\n  branch\n"
+        assert doc.id == "fallback" && doc.title == "kept" && doc.turns == 0 && doc.stamp == 7
+    }
+}
+
+test "Pi validates each row before applying its content or allowing a clean retirement" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let prompt = r#"{"message":{"content":[{"text":"café \u03bb","type":"text"}],"role":"user"},"type":"message"}"#
+        let ignored = r#"{"message":{"details":{"type":"message","role":"user","content":"hidden"},"role":"toolResult"},"type":"message"}"#
+        let reply = r#"{"type":"message","message":{"role":"assistant","content":"done"}}"#
+        let .Some(doc) = pi_fixture("$prompt\n$ignored\n$reply trailing\n$reply")? else { fail bsqlite.Error.Mismatch }
+        assert doc.body == "» café λ\n  done\n"
+        assert doc.turns == 1
+        for line in [
+            r#"{"type":"message","message":{"role":"user","role":"toolResult","content":"hidden"}}"#,
+            r#"{"type":"message","message":{"role":"user","content":"first","content":"second"}}"#,
+            r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"first","text":"second"}]}}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":false}]}}"#,
+            r#"{"type":"message","message":{"role":"toolResult","details":{"unterminated":true}"#,
+        ] {
+            assert (try pi_fixture("$prompt\n$line")) is .Err(.Mismatch)
+        }
+    }
+}
+
+test "Pi discards partial and unterminated input between files in the same group" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fr-pi-group")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let scan = FileScan {}
+        let question = r#"{"type":"message","message":{"role":"user","content":"question"}}"#
+        for name in ["broken", "first", "next", "third", "fourth", "fifth", "last"] {
+            let path = "$root/$name.jsonl"
+            std.sys.write_text(path, if name == "broken" { "{" } else { question })?
+            let stat = std.sys.Fs.lstat(path)?
+            scan.edits.push(FileEdit { path: move path, stat, meta: "", marker: "${stat.modified.ns}:${stat.len}", old: .None })
+        }
+        let changes: Vec<Change> = []
+        let incomplete = false
+        parse_edits("pi", scan, mut changes, mut incomplete)?
+        // Seven inputs give three pairs and one short final group.
+        assert incomplete && changes.len() == 6
+        let expected = ["first", "next", "third", "fourth", "fifth", "last"]
+        for i in 0..expected.len() { assert changes[i].docs[0].id == expected[i] }
+        for change in changes { assert change.docs[0].body == "» question\n" }
+    }
+}

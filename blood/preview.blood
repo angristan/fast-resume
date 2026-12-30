@@ -1,0 +1,213 @@
+namespace fr
+
+// Tallyho returns byte spans relative to the passage. Its highest scoring
+// window may start many short lines before the first actual match.
+priv fn preview_anchor(index: tallyho.Index, key: str, body: str, query: str) -> tallyho.Span {
+    let empty = tallyho.Span { start: 0, end: 0 }
+    let text = parse_filters(query).text
+    if text.is_empty() || body.is_empty() { return empty }
+    // The ranker's raw fuzzy alternative treats syntax as literal text:
+    // "-word" is one edit from "word". Keep exclusions and fields intact.
+    let structured = text.starts_with("-") || text.contains(" -") || text.contains(":") ||
+        text.contains("NOT ") || text.contains("\"") || text.contains("(")
+    let parsed = if structured { try exact_query(text) } else { try text_query(text, 0) }
+    let .Ok(q) = parsed else { return empty }
+    if q.clauses.is_empty() { return empty }
+    let width: u64 = 256
+    if body.len() <= 524_288 {
+        let request = tallyho.PassageRequest { id: key.clone(), field: "content", query: q.clone(), width }
+        if (try tallyho.best_passage(index, request)) is .Ok(p) && !p.spans.is_empty() {
+            return tallyho.Span { start: p.start + p.spans[0].start, end: p.start + p.spans[0].end }
+        }
+    }
+    // A single stored value supports first-match snippets beyond the
+    // passage budget, including fuzzy matches and tokens wider than width.
+    let .Ok(s) = try tallyho.snippet(index, key, "content", q, width) else { return empty }
+    if s.spans.is_empty() { return empty }
+    let .Ok(at) = try body.find_from(s.text, 0) else { return empty }
+    tallyho.Span { start: at + s.spans[0].start, end: at + s.spans[0].end }
+}
+
+priv struct Preview {
+    key: str = ""
+    query: str = ""
+    body: str = ""
+    messages: Vec<u64> = []
+    starts: Vec<u64> = []
+    transcript: StyledTranscript = StyledTranscript {}
+    head: Vec<str> = []
+    fixed: bool = false
+    height: u64 = 0
+    offset: u64 = 0
+    target: u64 = 0
+    limit: u64 = 0
+    animate_at: u64 = 0
+    head_row: Option<u64> = .None
+    width: u64 = 0
+    anchor: tallyho.Span = tallyho.Span { start: 0, end: 0 }
+    manual: bool = false
+    scroll: u64 = 0
+    stale: bool = false
+}
+
+priv fn preview_row(starts: Vec<u64>, offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+// The preview header scrolls with the transcript unless an image occupies
+// the top four rows. Retain the source byte of the user's target on reflow.
+priv fn header_lines(mut rows: Vec<str>, raw: str, width: u64) {
+    let text = display_text(raw)
+    let start = 0u64
+    while start < text.len() && width > 0 {
+        let end = start
+        let split = start
+        let used = 0u64
+        while end < text.len() {
+            let cluster = text.cluster_at(end)
+            if text.byte(end) == 32 && end > start { split = end }
+            if used + cluster.width > width && end != start { break }
+            used += cluster.width
+            end = cluster.end
+        }
+        if end < text.len() && split > start { end = split }
+        rows.push(text[start..end].clone())
+        start = end
+        while start < text.len() && text.byte(start) == 32 { start += 1 }
+    }
+}
+
+priv fn preview_header(entry: Entry, home: str, width: u64, fixed: bool) -> Vec<str> needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: entry.stamp }
+    let local = (try std.time.local(stamp)).ok() ?? std.time.utc(stamp)
+    let clock = "${two_digits(local.time.hour.to_u64())}:${two_digits(local.time.minute.to_u64())}"
+    let title = "${entry.agent}  ${entry.title}"
+    let location = "${display_path(entry.directory, home)}  ${date_label(entry.stamp)} $clock"
+    if fixed { return [fit_text(title, width - 9), fit_text(location, width - 9)] }
+    let rows: Vec<str> = []
+    header_lines(mut rows, title, width)
+    header_lines(mut rows, location, width)
+    rows.push("")
+    move rows
+}
+
+priv fn preview_target(pane: Preview, header: u64) -> u64 {
+    let first = header + preview_row(pane.starts, pane.anchor.start)
+    if pane.manual { return pane.head_row ?? first }
+    if pane.anchor.end == 0 { return 0 }
+    let last = header + preview_row(pane.starts, pane.anchor.end - 1)
+    // Keep the header stable for short conversations, unless it cuts a
+    // match in two. In longer transcripts, jump only for offscreen hits.
+    if last < pane.height || (first >= pane.height && pane.starts.len() <= pane.height) { return 0 }
+    // Show some preceding context, yielding that space to a wrapped match.
+    let top = first - std.num.min(first, pane.height / 3)
+    std.num.min(first, std.num.max(top, last + 1 - pane.height))
+}
+
+priv fn prepare_preview(data: Sessions, entry: Entry, query: str, width: u64, height: u64, mut pane: Preview,
+                        home: str = "", fixed: bool = false) needs { std.sys.Clock } {
+    let key = session_key(entry.agent, entry.id)
+    let changed = key != pane.key
+    let reload = changed || pane.stale
+    let searching = pane.query != query
+    let reflow = reload || pane.width != width || pane.fixed != fixed
+    if !reflow && !searching && pane.height == height { return }
+    if changed || searching { pane.manual = false }
+    if reload {
+        pane.body = session_preview(data, entry, mut pane.messages)
+        pane.key = move key
+        pane.stale = false
+    }
+    if reload || searching {
+        pane.query = query.clone()
+        if !pane.manual { pane.anchor = preview_anchor(data.index, pane.key, pane.body, query) }
+    }
+    if reflow {
+        pane.head = preview_header(entry, home, width, fixed)
+        pane.fixed = fixed
+        prepare_transcript(mut pane, width, entry.agent)
+    }
+    pane.height = height
+    let header = if fixed { 0u64 } else { pane.head.len() }
+    let total = pane.starts.len() + header
+    pane.limit = total - std.num.min(height, total)
+    pane.target = std.num.min(pane.limit, preview_target(pane, header))
+    pane.offset = pane.target
+    pane.scroll = pane.offset - std.num.min(header, pane.offset)
+    pane.animate_at = 0
+}
+
+priv fn preview_logo(area: Panel, art: bool) -> bool { art && area.w > 52 && area.h > 9 }
+
+priv fn scroll_preview(data: Sessions, mut state: Picker, cols: u64, rows: u64, down: bool) needs { std.sys.Clock } {
+    let area = picker_layout(cols, rows, state.preview).preview
+    if area.w <= 4 || area.h <= 2 || state.hits.is_empty() { return }
+    let fixed = preview_logo(area, state.art)
+    let height = area.h - (if fixed { 6u64 } else { 2u64 })
+    // Selection and a wheel event may arrive together before the next frame.
+    prepare_preview(data, state.hits[state.selected], state.query, area.w - 4, height, mut state.pane, state.home, fixed)
+    let top = state.pane.target
+    let next = if down { std.num.min(top + 3, state.pane.limit) } else { top - std.num.min(top, 3) }
+    if top == next { return }
+    let header = if fixed { 0u64 } else { state.pane.head.len() }
+    state.pane.target = next
+    state.pane.head_row = if next < header { .Some(next) } else { .None }
+    let at = if next >= header { state.pane.starts[next - header] } else { 0u64 }
+    state.pane.anchor = tallyho.Span { start: at, end: at }
+    state.pane.manual = true
+    if state.pane.animate_at == 0 { state.pane.animate_at = std.perf.now_ns() }
+}
+
+priv fn step_preview(mut pane: Preview, now: u64) {
+    if pane.animate_at == 0 || now < pane.animate_at { return }
+    let distance = std.num.max(pane.offset, pane.target) - std.num.min(pane.offset, pane.target)
+    if distance > 0 {
+        let step = std.num.max<u64>(1, (distance * 3 + 5) / 10)
+        if pane.offset < pane.target { pane.offset += step } else { pane.offset -= step }
+    }
+    let header = if pane.fixed { 0u64 } else { pane.head.len() }
+    pane.scroll = pane.offset - std.num.min(header, pane.offset)
+    pane.animate_at = if pane.offset == pane.target { 0u64 } else { now + 16_000_000 }
+}
+
+priv fn draw_preview(mut grid: terminal.Grid, area: Panel, data: Sessions, mut state: Picker, theme: Palette, mut logos: Vec<Logo>)
+    needs { std.sys.Clock } {
+    panel_border(mut grid, area, " Preview ", theme.panel_border)
+    if area.w <= 4 || area.h <= 2 { return }
+    let x = area.x + 2
+    let top = area.y + 1
+    let width = area.w - 4
+    if state.hits.is_empty() {
+        line(mut grid, x, top, width, "No session selected", terminal.style_fg(theme.muted))
+        return
+    }
+    let entry = state.hits[state.selected]
+    let fixed = preview_logo(area, state.art)
+    let height = area.h - (if fixed { 6u64 } else { 2u64 })
+    prepare_preview(data, entry, state.query, width, height, mut state.pane, state.home, fixed)
+    step_preview(mut state.pane, std.perf.now_ns())
+    let pane = state.pane
+    let start = if fixed { 0u64 } else { std.num.min(pane.offset, pane.head.len()) }
+    let shown = std.num.min(height, pane.head.len() - start)
+    let style = terminal.style_fg(theme.muted)
+    for i in start..start + shown {
+        let y = top + i - start
+        if i == 0 {
+            line(mut grid, x, y, width, pane.head[i], terminal.style_full(.Default, .Default, terminal.ATTR_BOLD))
+            line(mut grid, x, y, width, entry.agent, bold(badge_color(agent_badge(entry.agent), state.light)))
+        } else {
+            line(mut grid, x, y, width, pane.head[i], style)
+        }
+    }
+    if fixed { logos.push(Logo { agent: entry.agent.clone(), x: x + width - 8, y: top, large: true }) }
+    let y = if fixed { top + 4 } else { top + shown }
+    let remaining = if fixed { height } else { height - shown }
+    draw_transcript(mut grid, pane, x, y, width, remaining, state.highlight, state.light)
+    scrollbar(mut grid, area, if fixed { top + 4 } else { top }, height, pane.limit, pane.offset, theme.muted)
+}

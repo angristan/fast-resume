@@ -1,0 +1,108 @@
+namespace fr
+
+priv fn valid_filter(keyword: str, value: str) -> bool {
+    if keyword == "dir:" { return true }
+    let options = choices(value, false)
+    for option in options {
+        let word = if option.starts_with("!") { tail(option, 1) } else { option.clone() }
+        if keyword == "agent:" {
+            if !agent_names().contains(word) { return false }
+        } else if word != "today" && word != "yesterday" && relative_date(word, false, 0).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn paint_token(mut grid: terminal.Grid, text: str, x: u64, width: u64, theme: Palette) {
+    let start = if text.starts_with("-") { 1u64 } else { 0u64 }
+    let word = text[start..text.len()]
+    let key = if word.starts_with("agent:") { "agent:" } else if word.starts_with("dir:") { "dir:" }
+        else if word.starts_with("date:") { "date:" } else { "" }
+    if key.is_empty() || key.len() == word.len() {
+        line(mut grid, x, 2, width, text, terminal.default_style())
+        return
+    }
+    let value = word[key.len()..word.len()]
+    let valid = valid_filter(key, value)
+    if start > 0 { line(mut grid, x, 2, 1, "-", bold(theme.error)) }
+    line(mut grid, x + start, 2, key.len(), key, bold(if valid { theme.info } else { theme.error }))
+    let col = x + start + key.len()
+    if !valid {
+        line(mut grid, col, 2, width, value, terminal.style_full(theme.error, .Default, terminal.ATTR_STRIKE))
+    } else if value.starts_with("!") {
+        line(mut grid, col, 2, 1, "!", bold(theme.error))
+        line(mut grid, col + 1, 2, width, value[1..value.len()], terminal.style_fg(theme.success))
+    } else { line(mut grid, col, 2, width, value, terminal.style_fg(theme.success)) }
+}
+
+// Return a byte window and a cell position. A cursor at the right edge
+// needs one free cell even when the previous cluster is double-width.
+@derive(Copy)
+priv struct InputView { start: u64, end: u64, cursor: u64 }
+
+priv fn input_view(query: str, cursor: u64, width: u64) -> InputView {
+    let view_start = 0u64
+    let end = 0u64
+    let used = 0u64
+    while end < cursor {
+        let cluster = query.cluster_at(end)
+        if cluster.end > cursor { break }
+        used += cluster.width
+        end = cluster.end
+        while used >= width && view_start < end {
+            let first = query.cluster_at(view_start)
+            used -= first.width
+            view_start = first.end
+        }
+    }
+    let col = used
+    while end < query.len() {
+        let cluster = query.cluster_at(end)
+        if used + cluster.width > width { break }
+        used += cluster.width
+        end = cluster.end
+    }
+    InputView { start: view_start, end, cursor: col }
+}
+
+priv fn draw_search(mut grid: terminal.Grid, state: Picker, theme: Palette) {
+    let width = grid.cols - 5
+    panel_border(mut grid, Panel { x: 0, y: 1, w: grid.cols, h: 3 }, " Search ", theme.accent)
+    line(mut grid, 1, 2, 3, " / ", bold(theme.accent))
+    line(mut grid, 4, 2, width, std.text.repeat(" ", width), terminal.default_style())
+    let text = display_text(state.query)
+    let cursor = if text == state.query { state.cursor } else { display_text(prefix(state.query, state.cursor)).len() }
+    let slice = input_view(text, cursor, width)
+    terminal.set_cursor(mut grid, 4 + slice.cursor, 2, true)
+    if text.is_empty() {
+        let hint = fit_text("Search titles, messages, paths. Try agent:claude", width)
+        line(mut grid, 4, 2, width, hint, terminal.style_full(theme.muted, .Default, terminal.ATTR_ITALIC))
+        return
+    }
+    let x = 4u64
+    let at = slice.start
+    while at < slice.end {
+        let from = at
+        while at < slice.end {
+            let d = std.text.decode_char(text, at)
+            if std.text.is_whitespace(d.c) { break }
+            at += d.len
+        }
+        if at > from {
+            let token = text[from..at]
+            let cells = token.str_width()
+            paint_token(mut grid, token, x, cells, theme)
+            x += cells
+        }
+        if at < slice.end {
+            let d = std.text.decode_char(text, at)
+            x += std.text.char_width(d.c)
+            at += d.len
+        }
+    }
+    if x < grid.cols - 1 && slice.end == text.len() {
+        let room = grid.cols - 1 - x
+        line(mut grid, x, 2, room, fit_text(suggestion(state), room), terminal.style_fg(theme.muted))
+    }
+}

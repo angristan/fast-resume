@@ -1,0 +1,100 @@
+namespace fr
+
+priv fn progress_record(event: RefreshEvent) -> str {
+    "$REFRESH_PREFIX${std.json.encode(event)}\n"
+}
+
+test "refresh progress survives split and coalesced records" {
+    let progress = RefreshProgress { started: 100 }
+    let scan = progress_record(.Scanning { agent: "claude", changed: 8 })
+    progress_bytes(mut progress, scan[0..17])
+    assert refresh_progress(progress, 200) == "refreshing session stores"
+    progress_bytes(mut progress, scan[17..scan.len()])
+    assert refresh_progress(progress, 1_000_000_100) == "scanning claude, 8 changed so far, 1s"
+    let batch = progress_record(.Publishing { written: 4, changed: 34, deleted: 0 })
+    progress_bytes(mut progress, "${progress_record(.Checking { changed: 34 })}$batch")
+    assert progress.phase == "indexing 4/34 changed"
+    assert progress.agent.is_empty()
+    progress_bytes(mut progress, progress_record(.Waiting))
+    assert progress.phase == "waiting for another refresh"
+    progress_bytes(mut progress, progress_record(.ScanningStores { count: 14 }))
+    assert progress.phase == "scanning 14 stores"
+    progress_bytes(mut progress, progress_record(.Skipped { agent: "invalid\x1b", issue: .Io }))
+    assert progress.skipped.is_empty()
+    progress_bytes(mut progress, progress_record(.Skipped { agent: "pi", issue: .Settings }))
+    assert progress.skipped == "pi: invalid settings or source path"
+    assert progress.failure.is_empty()
+    progress.requested = .Some("opencode")
+    progress_bytes(mut progress, progress_record(.Skipped { agent: "opencode", issue: .Corrupt }))
+    progress_bytes(mut progress, progress_record(.Skipped { agent: "claude", issue: .Io }))
+    assert progress.requested_failed && progress.skipped == "opencode: corrupt or truncated data"
+}
+
+test "only committed batches prompt a snapshot check and queued actions keep their page" {
+    let state = Picker { query: "", hits: [], refreshing: true }
+    let progress = RefreshProgress {}
+    let next = 250_000_000u64
+    progress_bytes(mut progress, progress_record(.Publishing { written: 0, changed: 8, deleted: 0 }))
+    assert !snapshot_due(state, .None, mut progress, 1, next)
+    let batch = progress_record(.Publishing { written: 4, changed: 8, deleted: 0 })
+    progress_bytes(mut progress, batch[0..batch.len() - 1])
+    assert !snapshot_due(state, .None, mut progress, 2, next)
+    progress_bytes(mut progress, "\n")
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }
+    assert !snapshot_due(state, enter, mut progress, 3, next)
+    state.prompt = true
+    assert !snapshot_due(state, .None, mut progress, 4, next)
+    state.prompt = false
+    assert snapshot_due(state, .None, mut progress, 5, next)
+    assert !snapshot_due(state, .None, mut progress, 6, next)
+    progress_bytes(mut progress, "$batch${progress_record(.Reloading)}")
+    assert snapshot_due(state, .None, mut progress, 7, next)
+    assert !snapshot_due(state, .None, mut progress, 8, next)
+    assert snapshot_due(state, .None, mut progress, next, next)
+}
+
+test "short polls end at half a second or when merging starts" {
+    let state = Picker { query: "", hits: [], refreshing: true }
+    let progress = RefreshProgress { started: 7 }
+    let end = progress.started + 500_000_000
+    assert refresh_deadline(state, progress, end - 1, 0, .None) == end - 1 + 16_000_000
+    assert refresh_deadline(state, progress, end, 0, .None) == end + 100_000_000
+    assert refresh_deadline(state, progress, 7, 42, .None) == 42
+    progress_bytes(mut progress, progress_record(.Reloading))
+    assert snapshot_due(state, .None, mut progress, 8, end)
+    progress_bytes(mut progress, progress_record(.Merging))
+    assert snapshot_due(state, .None, mut progress, 9, end)
+    assert refresh_deadline(state, progress, 9, end, .None) == 100_000_009
+    let retry = 9 + refresh_interval(1, .Err(.Busy))
+    assert !snapshot_due(state, .None, mut progress, retry - 1, retry)
+    assert snapshot_due(state, .None, mut progress, retry, retry)
+}
+
+test "picker diagnostics never display raw child output or unrecognized agent names" {
+    let progress = RefreshProgress {}
+    let fake = progress_record(.Scanning { agent: "\x1b]52;c;bad\x07", changed: 1 })
+    progress_bytes(mut progress, "panic: /private/path\nfr-progress {bad}\n$fake")
+    progress_bytes(mut progress, b"\xff\n")
+    let garbage = std.text.repeat("x", 4096)
+    progress_bytes(mut progress, garbage)
+    assert progress.line.len() == 512
+    progress_bytes(mut progress, progress_record(.Waiting))
+    assert progress.phase.is_empty()
+    progress_bytes(mut progress, progress_record(.Scanning { agent: "opencode", changed: 3 }))
+    progress_bytes(mut progress, progress_record(.Failed { issue: refresh_issue(.InvalidHeader) }))
+    assert progress.failure == "opencode: corrupt or truncated data"
+    progress_bytes(mut progress, "unexpected message from /private/path\n")
+    assert progress.failure == "opencode: corrupt or truncated data"
+}
+
+test "per-agent trace counts use reconciled deletion keys" {
+    let progress = RefreshProgress {}
+    let scans: Vec<ScanTiming> = [ScanTiming { agent: "claude", changed: 1, elapsed: 3_900_000 },
+        ScanTiming { agent: "codex", changed: 0, elapsed: 1_009_000_000 }]
+    report_timings(move scans, ["codex:abc:def", "claude:def", "codex:abc"]) { event =>
+        progress_bytes(mut progress, progress_record(event))
+    }
+    assert progress.timings == ["refresh claude: 0.003s, changed=1, deleted=1",
+        "refresh codex: 1.009s, changed=0, deleted=2"]
+    assert progress.phase.is_empty()
+}

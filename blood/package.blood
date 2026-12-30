@@ -1,0 +1,12 @@
+Package {
+    name: "fr"
+    entry: "fr.main"
+    ffi: Ffi { symbols: ["chdir"] }
+    deps: [
+        Dep { name: "time", caps: [.Fs] }
+        Dep { name: "tallyho", caps: [.Fs, .Scheduler] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "ui.tokens" }
+        Dep { name: "terminal", caps: [.Env], allow_ffi: true }
+    ]
+}

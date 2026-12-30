@@ -1,0 +1,311 @@
+namespace fr
+
+test "Codex batches resolve collisions, duplicates and retry markers in snapshot order" {
+    let first = mark_batch(0)
+    let last = mark_batch(0)
+    for i in 0..400 {
+        add_mark(mut first, "/résumé/$i.jsonl", "first:$i")
+        add_mark(mut last, "/résumé/$i.jsonl", if i % 2 == 0 { "" } else { "later" })
+    }
+    add_mark(mut first, "empty", "")
+    add_mark(mut last, "empty", "valid")
+    add_mark(mut last, "last", "final")
+    let files = file_marks([move first, move last])
+    assert files.spans.len() == 402 && files.data.len() == 2
+    let collision = false
+    for i in 0..400 {
+        let .Some(slot) = file_slot(files, "/résumé/$i.jsonl") else { assert false; return }
+        assert slot == i
+        if files.spans[slot].next != 0 { collision = true }
+        assert same_mark(files, slot, if i % 2 == 0 { "" } else { "first:$i" })
+    }
+    assert collision && file_slot(files, "unseen").is_none()
+    assert file_slot(files, "empty") == .Some(400) && same_mark(files, 400, "")
+    assert file_slot(files, "last") == .Some(401) && same_mark(files, 401, "final")
+}
+
+priv fn unchanged_codex(root: str, original: Map<str, str>) -> bool
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let pending = Map.new<str, str>()
+    let batch = mark_batch(original.len())
+    for i in 0..original.len() { add_mark(mut batch, original.keys_view()[i], original.values_view()[i]) }
+    let files = file_marks([move batch])
+    let changes: Vec<Change> = []
+    let incomplete = false
+    incremental_codex(root, files, mut pending, mut changes, mut incomplete)?
+    !incomplete && changes.is_empty() && pending.is_empty()
+}
+
+test "unchanged Codex scans detect edits, renames, additions, omissions and symlinks" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-markers")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "sessions")?
+        std.sys.Fs.make_dir_all("$root/day")?
+        let path = "$root/day/one.jsonl"
+        std.sys.Fs.write_atomic(path, "a")?
+        let pending = Map.new<str, str>()
+        pending.insert_str_view(path, "${signature(path, true)?}:-:")
+        assert unchanged_codex(root, pending)?
+        std.sys.Fs.write_atomic(path, "longer")?
+        assert !unchanged_codex(root, pending)?
+        pending.insert_str_view(path, "${signature(path, true)?}:-:")
+        assert unchanged_codex(root, pending)?
+        let other = "$root/day/two.jsonl"
+        std.sys.Fs.rename(path, other)?
+        assert !unchanged_codex(root, pending)?
+        std.sys.Fs.write_atomic(path, "new")?
+        pending.insert_str_view(path, "${signature(path, true)?}:-:")
+        assert !unchanged_codex(root, pending)?
+        pending.insert_str_view(other, "${signature(other, true)?}:-:")
+        assert unchanged_codex(root, pending)?
+        std.sys.Fs.rename(other, "$root/day/ignored")?
+        assert !unchanged_codex(root, pending)?
+        let titles = std.r#test.TempDir.join(temp, "session_index.jsonl")?
+        std.sys.Fs.write_atomic(titles, "{")?
+        assert (try unchanged_codex(root, pending)).is_err()
+        std.sys.Fs.write_atomic(titles, r#"{"id":"one","thread_name":"New title"}"#)?
+        pending.insert_str_view(path, "${signature(path, true)?}:${signature(titles)?}:")
+        std.sys.Fs.symlink("one.jsonl", other)?
+        assert (try unchanged_codex(root, pending)) is .Err(.Io)
+    }
+}
+
+test "replacing a directory while a scan holds its descriptor aborts discovery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-swap")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "sessions")?
+        std.sys.Fs.make_dir_all(root)?
+        let dir = std.os.DirFd.open_dir_nofollow(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.sys.Fs.rename(root, "$root-old")?
+        std.sys.Fs.make_dir_all(root)?
+        let state = CodexScan {}
+        let pending = file_marks([])
+        assert (try scan_codex_dir(dir, root, 0, pending, "-", 1, mut state)) is .Err(.Io)
+    }
+}
+
+test "a partial Codex scan retains the missing path until a complete retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "sessions")?
+        let root = std.r#test.TempDir.join(temp, "index")?
+        std.sys.Fs.make_dir_all(dir)?
+        let sources = Sources { schema: 6, roots: [tallyho.Field { name: "codex", value: dir.clone() }] }
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--json"]) else { assert false; return }
+        let row = r#"{"type":"event_msg","payload":{"type":"user_message","message":"First prompt"}}"#
+        std.sys.Fs.write_atomic("$dir/file-one.jsonl", row)?
+        std.sys.Fs.write_atomic("$dir/file-two.jsonl", row)?
+        assert refresh_once(root, sources, opts)? == 2
+        let before = std.sys.Fs.read("$root/CURRENT")?
+        assert refresh_once(root, sources, opts)? == 2
+        assert std.sys.Fs.read("$root/CURRENT")? == before
+        std.sys.Fs.rename("$dir/file-two.jsonl", "$dir/ignored")?
+        std.sys.Fs.write_atomic("$dir/file-one.jsonl", "{")?
+        assert refresh_once(root, sources, opts)? == 2
+        assert std.sys.Fs.read("$root/CURRENT")? == before
+        std.sys.Fs.write_atomic("$dir/file-one.jsonl", "$row\n")?
+        assert refresh_once(root, sources, opts)? == 1
+        let updated = tallyho.open_index(root)?
+        defer tallyho.close(move updated)
+        assert tallyho.header(updated, "codex:one")?.id == "codex:one"
+        assert (try tallyho.header(updated, "codex:two")) is .Err(.Missing)
+    }
+}
+
+test "parallel small Codex edits commit while a torn row defers deletion until retry" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-parallel-retry")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "sessions")?
+        let root = std.r#test.TempDir.join(temp, "index")?
+        std.sys.Fs.make_dir_all(dir)?
+        let sources = Sources { schema: 6, roots: [tallyho.Field { name: "codex", value: dir.clone() }] }
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--json"]) else { assert false; return }
+        let row = r#"{"type":"event_msg","payload":{"type":"user_message","message":"Original"}}"#
+        for i in 0..66 { std.sys.Fs.write_atomic("$dir/file-$i.jsonl", row)? }
+        assert refresh_once(root, sources, opts)? == 66
+
+        std.sys.Fs.rename("$dir/file-65.jsonl", "$dir/ignored")?
+        std.sys.Fs.write_atomic("$dir/file-64.jsonl", "{")?
+        for i in 0..64 {
+            std.sys.Fs.write_atomic("$dir/file-$i.jsonl", row.replace("Original", "Edited prompt $i"))?
+        }
+        assert refresh_once(root, sources, opts)? == 66
+        let partial = tallyho.open_index(root)?
+        defer tallyho.close(move partial)
+        for i in 0..66 {
+            let h = tallyho.header(partial, "codex:$i")?
+            let expected = if i < 64 { "Edited prompt $i" } else { "Original" }
+            assert session_tag(h.tags, "caption")? == expected
+        }
+
+        std.sys.Fs.write_atomic("$dir/file-64.jsonl", row.replace("Original", "Recovered prompt"))?
+        assert refresh_once(root, sources, opts)? == 65
+        let updated = tallyho.open_index(root)?
+        defer tallyho.close(move updated)
+        let repaired = tallyho.header(updated, "codex:64")?
+        assert session_tag(repaired.tags, "caption")? == "Recovered prompt"
+        assert (try tallyho.header(updated, "codex:65")) is .Err(.Missing)
+    }
+}
+
+test "large Codex directories refresh from projected markers across chunks and abort on unsafe leaves" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-chunks")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "sessions")?
+        let root = std.r#test.TempDir.join(temp, "index")?
+        std.sys.Fs.make_dir_all(dir)?
+        let sources = Sources { schema: 6, roots: [tallyho.Field { name: "codex", value: dir.clone() }] }
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--json"]) else { assert false; return }
+        let text = r#"{"type":"event_msg","payload":{"type":"user_message","message":"First prompt"}}"#
+        let row: Vec<u8> = []
+        row.push_str(text)
+        let prefix = std.text.repeat("abcdefghij", 11)
+        for i in 0..1103 { std.sys.Fs.write("$dir/$prefix-$i.jsonl", row)? }
+        assert refresh_once(root, sources, opts)? == 1103
+        let before = std.sys.Fs.read("$root/CURRENT")?
+        assert refresh_once(root, sources, opts)? == 1103
+        assert std.sys.Fs.read("$root/CURRENT")? == before
+        std.sys.Fs.rename("$dir/$prefix-8.jsonl", "$dir/removed")?
+        let hidden = r#"{"type":"session_meta","payload":{"source":{"subagent":{}}}}"#
+        std.sys.Fs.write_atomic("$dir/$prefix-9.jsonl", hidden)?
+        std.sys.Fs.write_atomic("$dir/$prefix-942.jsonl", "$text\n")?
+        std.sys.Fs.symlink("removed", "$dir/unsafe.jsonl")?
+        assert (try refresh_once(root, sources, opts)) is .Err(.Io)
+        assert std.sys.Fs.read("$root/CURRENT")? == before
+        std.sys.Fs.rename("$dir/unsafe.jsonl", "$root/link")?
+        assert refresh_once(root, sources, opts)? == 1101
+        let after = std.sys.Fs.read("$root/CURRENT")?
+        assert after != before
+        assert refresh_once(root, sources, opts)? == 1101
+        assert std.sys.Fs.read("$root/CURRENT")? == after
+        if std.os.linux() {
+            let name: Vec<u8> = []
+            name.push_str("$dir/")
+            name.push(255)
+            name.push_str(".jsonl")
+            std.sys.Fs.write_atomic_os(std.path.OsPath.from_bytes(name.view_of()), row.view_of())?
+            assert (try refresh_once(root, sources, opts)) is .Err(.Io)
+            assert std.sys.Fs.read("$root/CURRENT")? == after
+        }
+    }
+}
+
+test "parallel Codex subtrees return every slot and edit once, and reject unsafe branches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-subtrees")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "sessions")?
+        let batch = mark_batch(8192)
+        for i in 0..8192 { add_mark(mut batch, "$root/missing-$i.jsonl", "old") }
+        for i in 0..9 {
+            let path = "$root/year-$i/month/day"
+            std.sys.Fs.make_dir_all(path)?
+            let file = "$path/file-$i.jsonl"
+            std.sys.Fs.write_atomic(file, "unchanged")?
+            add_mark(mut batch, file, "${signature(file, true)?}:-:")
+            std.sys.Fs.write_atomic("$path/new-$i.jsonl", "new")?
+        }
+        let pending = file_marks([move batch])
+        for width in [1u64, 4] {
+            let dir = std.os.DirFd.open_dir(root)?
+            defer std.os.DirFd.close_quiet(move dir)
+            let scan = CodexScan {}
+            scan_codex_dir(dir, root, 0, pending, "-", width, mut scan)?
+            check_directories(scan.dirs)?
+            assert scan.dirs.len() == 28 && scan.files.len() == 9 && scan.seen.len() == 9
+            scan.seen.sort()
+            let edits = Set.new<str>()
+            for item in scan.files { assert !item.indexed && edits.insert_str_view(item.path) }
+            for i in 0..9 {
+                assert scan.seen[i] == 8192 + i
+                assert edits.contains("$root/year-$i/month/day/new-$i.jsonl")
+            }
+        }
+        std.sys.Fs.symlink("file-6.jsonl", "$root/year-6/month/day/unsafe.jsonl")?
+        let dir = std.os.DirFd.open_dir(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let scan = CodexScan {}
+        assert (try scan_codex_dir(dir, root, 0, pending, "-", 4, mut scan)) is .Err(.Io)
+    }
+}
+
+test "Codex parse batches preserve discovery order, titles and torn rows and reject replaced inputs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-parse")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "sessions")?
+        std.sys.Fs.make_dir_all(dir)?
+        let row = r#"{"type":"event_msg","payload":{"type":"user_message","message":"First prompt"}}"#
+        let edits: Vec<CodexEdit> = []
+        let titles = Map.new<str, str>()
+        let huge = std.text.repeat("🐈猫", 65536)
+        let expected = std.text.repeat("🐈猫", 40)
+        titles.insert("58", "  $huge  ")
+        for i in 0..65 {
+            let path = "$dir/file-$i.jsonl"
+            std.sys.Fs.write_atomic(path, if i == 16 { "{" } else { row })?
+            let stat = std.sys.Fs.lstat(path)?
+            edits.push(CodexEdit { path: move path, stat, marker: "m$i", indexed: true })
+        }
+        // At 32 edits the torn row starts the third of four ranges.
+        for n in [31u64, 32, 33, 65] {
+            for width in [1u64, 4] {
+                let batch = edits.slice(0, n)
+                let changes: Vec<Change> = []
+                let incomplete = false
+                flush_codex_width(mut batch, titles, mut changes, mut incomplete, width)?
+                assert batch.is_empty() && incomplete && changes.len() == n - 1
+                for i in 0..changes.len() {
+                    let id = if i < 16 { i } else { i + 1 }
+                    assert changes[i].marker == "m$id" && changes[i].docs[0].id == "$id"
+                    if id == 58 { assert changes[i].docs[0].title == "$expected..." }
+                }
+            }
+        }
+        std.sys.Fs.rename("$dir/file-48.jsonl", "$dir/previous")?
+        std.sys.Fs.write_atomic("$dir/file-48.jsonl", row)?
+        for width in [1u64, 4] {
+            let retry = edits.clone()
+            let changes: Vec<Change> = []
+            let incomplete = false
+            assert (try flush_codex_width(mut retry, titles, mut changes, mut incomplete, width)) is .Err(.Io)
+        }
+    }
+}
+
+test "Codex queues 256 KiB inclusively and drains at 1024 edits or before a larger file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-boundaries")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = std.r#test.TempDir.join(temp, "file-small.jsonl")?
+        let row = r#"{"type":"event_msg","payload":{"type":"user_message","message":"Hello"}}"#
+        std.sys.Fs.write_atomic(path, row)?
+        let small = CodexEdit { path: path.clone(), stat: std.sys.Fs.lstat(path)?, marker: "small", indexed: false }
+        let titles = Map.new<str, str>()
+        let edits: Vec<CodexEdit> = []
+        let changes: Vec<Change> = []
+        let incomplete = false
+        // Reuse a single tiny input to exercise the count limit without a directory scan.
+        for i in 0..1023 {
+            queue_codex(mut edits, small.clone(), titles, mut changes, mut incomplete)?
+        }
+        assert edits.len() == 1023 && changes.is_empty()
+        for size in [262144u64, 262143, 262145] {
+            let file = std.r#test.TempDir.join(temp, "file-$size.jsonl")?
+            let padding = std.text.repeat(" ", size - row.len())
+            std.sys.Fs.write_atomic(file, "$row$padding")?
+            let edit = CodexEdit { path: file.clone(), stat: std.sys.Fs.lstat(file)?, marker: "$size", indexed: false }
+            queue_codex(mut edits, move edit, titles, mut changes, mut incomplete)?
+            if size == 262144 { assert edits.is_empty() && changes.len() == 1024 }
+            if size == 262143 { assert edits.len() == 1 && changes.len() == 1024 }
+        }
+        assert !incomplete && edits.is_empty() && changes.len() == 1026
+        assert changes[1023].marker == "262144" && changes[1024].marker == "262143" && changes[1025].marker == "262145"
+    }
+}

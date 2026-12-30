@@ -1,0 +1,83 @@
+namespace fr
+
+// Only main, with the live Linux clock and a single listing, opts in.
+// Never interpret an empty/invalid TZ as unset or search the process's
+// current directory, TZDIR, or libc's implementation-specific name paths.
+priv fn calendar_path() -> Option<str> needs { std.sys.Env } {
+    let tz = std.sys.Env.var_strict("TZ") catch { std.Malformed { .. } => return .None }
+    let .Some(raw) = tz else { return .Some("/etc/localtime") }
+    let path = if raw.starts_with(":") { tail(raw, 1) } else { raw.clone() }
+    for root in ["/etc/zoneinfo/", "/usr/share/zoneinfo/"] {
+        if !path.starts_with(root) { continue }
+        let name = tail(path, root.len())
+        if !time.is_valid_zone_name(name) { return .None }
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                c == '/' || c == '_' || c == '-' || c == '+' { continue }
+            return .None
+        }
+        return .Some(move path)
+    }
+    .None
+}
+
+// Trust the system zoneinfo directories and their administrators. Resolve
+// both ends because /etc/zoneinfo can itself point into the Nix store.
+priv fn calendar_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    if path == "/etc/localtime" && resolved == path { return .Some(move resolved) }
+    for base in ["/etc/zoneinfo", "/usr/share/zoneinfo"] {
+        if path != "/etc/localtime" && !path.starts_with("$base/") { continue }
+        let root = std.sys.Fs.resolve(base) catch { std.sys.IoError { .. } => continue }
+        if root != "/" && resolved.starts_with("$root/") { return .Some(move resolved) }
+    }
+    .None
+}
+
+priv fn listing_calendar(query: str, now: i64) -> Option<time.TimeZone>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !std.os.linux() || !query.contains("date:") { return .None }
+    let date = parse_filters(query).date
+    if date != "today" && date != "!today" && date != "yesterday" && date != "!yesterday" { return .None }
+    let .Some(path) = calendar_path() else { return .None }
+    let .Some(file) = calendar_file(path) else { return .None }
+    let before = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return .None }
+    if !(before.kind is .File) || before.file_id().is_none() { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(file, time.MAX_TZIF_BYTES) catch { std.sys.IoError { .. } => return .None }
+    let zone = time.TimeZone.parse(data.view_of()) catch { time.TzError { .. } => return .None }
+    let stamp = std.time.Timestamp { ns: now }
+    let offset = std.sys.Clock.zone_offset(stamp) catch { std.sys.IoError { .. } => return .None }
+    if zone.offset_at_timestamp(stamp).offset_secs.to_i64() != offset { return .None }
+    let .Some(current) = calendar_file(path) else { return .None }
+    if current != file { return .None }
+    let after = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return .None }
+    if before.file_id() != after.file_id() || before.changed.ns != after.changed.ns ||
+       before.modified.ns != after.modified.ns || before.len != after.len || data.len() != after.len { return .None }
+    .Some(move zone)
+}
+
+// Check the parsed rule at every distinct candidate, including keys within
+// the same second. Any change in offset, disagreement or clock error sends
+// the complete set through the original disjoint-run calculation.
+priv fn calendar_offset(zone: time.TimeZone, stamps: Vec<i64>, now: i64, target: i64, stop: std.sync.WaitFlag)
+    -> Option<i64> needs { std.sys.Clock } fails { tallyho.Error } {
+    if stamps.len() < 4096 { return .None }
+    let expected = zone.offset_at_timestamp(std.time.Timestamp { ns: now }).offset_secs.to_i64()
+    if expected < -89999 || expected > 93599 { return .None }
+    let midnight = target * 86400 - expected
+    let start = std.i64.saturating_mul(midnight, 1000000000)
+    let end = std.i64.saturating_mul(midnight + 86400, 1000000000)
+    for ns in [now, stamps[0], stamps[stamps.len() - 1], start, end,
+               std.i64.saturating_sub(start, 1), std.i64.saturating_sub(end, 1)] {
+        let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns }) catch { std.sys.IoError { .. } => return .None }
+        if offset != expected || zone.offset_at_timestamp(std.time.Timestamp { ns }).offset_secs.to_i64() != expected { return .None }
+    }
+    for i in 0..stamps.len() {
+        if i % 256 == 0 && stop.is_set() { fail .Limit }
+        if i > 0 && stamps[i] == stamps[i - 1] { continue }
+        let seconds = std.i64.div_floor(stamps[i], 1000000000)
+        if zone.offset_at(seconds).offset_secs.to_i64() != expected { return .None }
+    }
+    .Some(expected)
+}

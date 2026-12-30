@@ -1,0 +1,150 @@
+namespace fr
+
+test "wrapped offsets count UTF-8 bytes and terminal cells separately" {
+    let preview = Preview { body: "猫éa猫\n\nz\n" }
+    prepare_transcript(mut preview, 3, "claude")
+    let rows = preview.starts
+    assert rows == [0, 5, 10, 11]
+    assert preview_row(rows, 3) == 0
+    assert preview_row(rows, 5) == 1
+    assert preview_row(rows, 11) == 3
+    let empty = Preview {}
+    prepare_transcript(mut empty, 5, "codex")
+    assert empty.starts.is_empty()
+}
+
+test "passages map positive exact and fuzzy content to original bytes" {
+    let batch = tallyho.Batch {}
+    let prefix_text = "caption\n${std.text.repeat("猫é ", 120)}"
+    let body = "${prefix_text}middleware\n${std.text.repeat("abc ", 100)}café"
+    example(mut batch, "claude", "sample", 1, "/repo/dironly", "caption", body[8..body.len()])
+    let index = tallyho.in_memory(batch)?
+    defer tallyho.close(move index)
+    for query in ["middleware", "midleware", "agent:claude content:middleware"] {
+        let hit = preview_anchor(index, "claude:sample", body, query)
+        assert hit.start == prefix_text.len() && hit.end == hit.start + "middleware".len()
+    }
+    let hit = preview_anchor(index, "claude:sample", body, "CAFÉ")
+    assert hit.start == body.len() - 5 && hit.end == body.len()
+    for query in ["", "agent:claude", "title:middleware", "dironly", "absent", "-middleware"] {
+        assert preview_anchor(index, "claude:sample", body, query).end == 0
+    }
+}
+
+test "the scrollbar thumb keeps its size and reaches the last row" {
+    let area = Panel { x: 2, y: 1, w: 8, h: 17 }
+    for offset in [0u64, 16, 85] {
+        let grid = terminal.new_grid(12, 20)
+        panel_border(mut grid, area, "", .Default)
+        scrollbar(mut grid, area, 2, 15, 85, offset, .Default)
+        let first = if offset == 0 { 2u64 } else if offset == 16 { 4u64 } else { 15u64 }
+        for y in 2u64..17 {
+            let symbol = if y >= first && y < first + 2 { "┃" } else { "│" }
+            assert terminal.cell_text(grid, 9, y) == symbol
+        }
+    }
+}
+
+test "active tab stays visible and clickable at minimum width" {
+    let names = ["All", "claude", "codex", "copilot-cli", "copilot-vscode"]
+    let tabs: Vec<AgentTab> = []
+    for name in names { tabs.push(AgentTab { name: name.clone(), badge: agent_badge(name) }) }
+    let visible = tab_layout(tabs, ["copilot-vscode"], 24, false)
+    assert visible.len() == 2 && visible[0].index == 0
+    assert visible[1].chosen && visible[1].index == 4
+    assert visible[1].x == 6 && visible[1].end == 15
+    assert tabs[3].badge == "copilot" && tabs[4].badge == "vscode"
+}
+
+test "query time stays pinned across no-op edits and expanded pages" {
+    provide { std.sys.Clock.Live } {
+        let sessions = demo_sessions(1784111000000000000)?
+        defer close_sessions(move sessions)
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--demo"]) else { assert false; return }
+        let state = Picker { query: "", hits: [] }
+        set_hits(mut state, rank(sessions, opts, "", 42, 0, 1)?, 42)
+        refresh_hits(sessions, opts, mut state)
+        assert state.ranked_at == 42 && state.hits.len() == 1
+        let .Some(job) = search_request(mut state, true) else { assert false; return }
+        let obsolete = search_page(sessions, opts, job)
+        apply_page(mut state, job, search_page(sessions, opts, job))
+        assert state.ranked_at == 42 && state.hits.len() == 6
+        state.query = "navbar"
+        refresh_hits(sessions, opts, mut state)
+        assert state.ranked_at > 42 && state.hits.len() == 1
+        // Neither the old page nor its failure can overwrite a later search.
+        apply_page(mut state, job, move obsolete)
+        apply_page(mut state, job, .Err(.Limit))
+        assert state.problem == "" && state.hits.len() == 1 && state.hits[0].agent == "claude"
+    }
+}
+
+test "compact previews keep their header and overlays preserve the query cursor" {
+    provide { std.sys.Clock.Live } {
+        let now = 1784111000000000000i64
+        let sessions = demo_sessions(now)?
+        defer close_sessions(move sessions)
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--demo"]) else { assert false; return }
+        let state = Picker { query: "clock", cursor: 3, hits: [] }
+        set_hits(mut state, rank(sessions, opts, "clock", now, 0, 1)?, now)
+        let grid = terminal.new_grid(55, 20)
+        let _ = draw(mut grid, sessions, mut state)
+        assert state.pane.anchor.start > 0 && state.pane.limit > 0 && state.pane.offset == 0
+        assert dialog_row(grid, 14).contains("codex  Review authentication")
+        scroll_preview(sessions, mut state, 55, 20, true)
+        assert state.pane.manual && state.pane.target == state.pane.limit
+        let wide = terminal.new_grid(140, 28)
+        for help in [true, false] {
+            state.help = help
+            state.prompt = !help
+            let _ = draw(mut wide, sessions, mut state)
+            assert wide.cursor_visible && wide.cursor_row == 2 && wide.cursor_col == 7
+        }
+    }
+}
+
+test "a match wrapping off the first page stays fully visible after reflow" {
+    provide { std.sys.Clock.Live } {
+        let batch = tallyho.Batch {}
+        let reply = "${std.text.repeat("x", 38)} lighthouse${std.text.repeat("\nline", 20)}"
+        example(mut batch, "claude", "sample", 1, "/repo", "caption", reply)
+        let index = tallyho.in_memory(batch)?
+        let sessions = Sessions { index, visible: Set.new(), restricted: false, location: "memory", disk: 0 }
+        defer close_sessions(move sessions)
+        let entry = Entry { path: "", marker: "", agent: "claude", id: "sample", directory: "/repo",
+            title: "caption", stamp: 1, turns: 2, content_bytes: batch.documents[0].text[1].value.len() }
+        let pane = Preview {}
+        prepare_preview(sessions, entry, "lighthouse", 49, 5, mut pane)
+        assert pane.offset == 0
+        // At width 40 only the first letter fits on the last row of the first page.
+        prepare_preview(sessions, entry, "lighthouse", 40, 5, mut pane)
+        let first = pane.head.len() + preview_row(pane.starts, 8 + 39)
+        let last = pane.head.len() + preview_row(pane.starts, 8 + 39 + 9)
+        assert first == 4 && last == 5
+        assert pane.offset <= first && pane.offset + pane.height > last
+        prepare_preview(sessions, entry, "lighthouse", 49, 5, mut pane)
+        assert pane.offset == 0
+    }
+}
+
+test "reflow preserves the top manual byte and a new query restores automatic focus" {
+    provide { std.sys.Clock.Live } {
+        let batch = tallyho.Batch {}
+        let filler = std.text.repeat("猫é ", 200)
+        example(mut batch, "claude", "sample", 1, "/repo", "caption", "$filler lighthouse $filler")
+        let index = tallyho.in_memory(batch)?
+        let data = Sessions { index, visible: Set.new(), restricted: false, location: "memory", disk: 0 }
+        defer close_sessions(move data)
+        let entry = Entry { path: "", marker: "", agent: "claude", id: "sample", directory: "/repo",
+            title: "caption", stamp: 1, turns: 2, content_bytes: batch.documents[0].text[1].value.len() }
+        let state = Picker { query: "lighthouse", hits: [entry] }
+        scroll_preview(data, mut state, 140, 24, true)
+        assert state.pane.manual && state.pane.anchor.start > 0
+        let anchor = state.pane.anchor.start
+        prepare_preview(data, state.hits[0], state.query, 34, 10, mut state.pane)
+        assert state.pane.starts[state.pane.scroll] <= anchor
+        assert state.pane.starts[state.pane.scroll + 1] > anchor
+        prepare_preview(data, state.hits[0], "title:caption", 34, 10, mut state.pane)
+        assert state.pane.scroll == 0 && !state.pane.manual
+    }
+}

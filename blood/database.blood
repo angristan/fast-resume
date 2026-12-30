@@ -1,0 +1,183 @@
+namespace fr
+
+fn table_names(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT name FROM sqlite_master WHERE type='table'")?
+    let names: Vec<str> = []
+    for i in 0..rows.len() { names.push(col(rows, i, 0)?) }
+    names
+}
+
+priv fn cursor_meta(mut doc: Document, row: std.json.Value) {
+    let name = field(row, "name")
+    if doc.title == "" { doc.title = if name == "" { field(row, "title") } else { move name } }
+    if doc.title == "New Agent" { doc.title = "" }
+    if doc.directory == "" { doc.directory = field(row, "cwd") }
+    if doc.directory == "" { doc.directory = field(row, "workspace") }
+    let mode = field(row, "approvalMode")
+    if flag(row, "isRunEverything") || mode == "unrestricted" || mode == "runEverything" || mode == "yolo" {
+        doc.yolo = true
+    }
+    doc.stamp = event_time(row, "createdAt") ?? doc.stamp
+}
+
+priv fn crush_text(raw: str) -> str fails { bsqlite.Error } {
+    let parts = parse_row(raw)?
+    if !parts.is_array() { fail bsqlite.Error.Mismatch }
+    let lines: Vec<str> = []
+    for i in 0..parts.len() {
+        let .Some(part) = parts.at_view(i) else { fail .Mismatch }
+        let kind = part_kind(part)?
+        if kind.trim() == "" { fail .Mismatch }
+        if kind == "text" {
+            lines.push(adapter_text(part, "data", "text")?)
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn cursor_values(mut db: bsqlite.Database, table: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let columns = column_names(mut db, table)?
+    let key = if columns.contains("value") { "value" } else if columns.contains("data") { "data" }
+        else { fail bsqlite.Error.Mismatch }
+    db.query("SELECT cast($key as text) FROM $table WHERE $key IS NOT NULL ORDER BY rowid")?
+}
+
+priv fn cursor_docs(mut db: bsqlite.Database, dir: str, path: str, stamp: i64) -> Vec<Document>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let doc = Document { agent: "cursor", id: leaf(parent_of(path)), stamp }
+    let sidecar = "${parent_of(path)}/meta.json"
+    if exists(sidecar)? { cursor_meta(mut doc, source_json(sidecar)?) }
+    if table_names(mut db)?.contains("meta") {
+        let metadata = cursor_values(mut db, "meta")?
+        for i in 0..metadata.len() {
+            if (try col(metadata, i, 0)).ok() is .Some(raw) && cursor_json(raw) is .Some(row) {
+                cursor_meta(mut doc, row)
+            }
+        }
+    }
+    if doc.directory == "" { doc.directory = dir.clone() }
+    let workspace = leaf(parent_of(parent_of(path)))
+    let latest = 0i64
+    let rows = cursor_values(mut db, "blobs")?
+    for i in 0..rows.len() {
+        let .Some(raw) = (try col(rows, i, 0)).ok() else { continue }
+        if cursor_json(raw) is .Some(row) {
+            cursor_record(mut doc, workspace, row, 0, mut latest)?
+        } else if (try raw.rfind("$")).ok() is .Some(end) {
+            let id = tail(raw, end + 1).trim()
+            if id.len >= 8 && id.contains("-") { cursor_user(mut doc, workspace, prefix(raw, end).replace("\x00", "")) }
+        }
+    }
+    if latest != 0 { doc.stamp = latest }
+    if !doc.has_user || doc.title == "" { fail bsqlite.Error.Mismatch }
+    [doc]
+}
+
+priv fn column_names(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT * FROM $table LIMIT 0")?
+    let names: Vec<str> = []
+    for column in rows.columns { names.push(column.name.clone()) }
+    names
+}
+
+// Include hidden sessions and inactive messages: filtering first can hide a
+// broken owner and make a previously indexed transcript look deleted.
+priv fn check_owners(mut db: bsqlite.Database, rows: bsqlite.RowSet)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids = Set.new<str>()
+    for i in 0..rows.len() {
+        if !ids.insert(identity(rows, i, 0)?) { fail .Constraint }
+    }
+    let owners = db.query("SELECT session_id FROM messages")?
+    for i in 0..owners.len() {
+        if !ids.contains(identity(owners, i, 0)?) { fail .Constraint }
+    }
+}
+
+priv fn conversation_role(rows: bsqlite.RowSet, i: u64) -> str fails { bsqlite.Error } {
+    let role = identity(rows, i, 0)?
+    // SQLite TEXT affinity can stringify a damaged numeric role.
+    if (try std.num.parse_f64(role.trim())).ok().is_some() { fail .Mismatch }
+    role
+}
+
+priv fn crush_session(rows: bsqlite.RowSet, i: u64, dir: str) -> Document fails { bsqlite.Error } {
+    let stamp = number(rows, i, 3)?
+    if stamp == 0 { stamp = number(rows, i, 4)? }
+    if stamp < 0 || stamp > 9223372036854 { fail .Mismatch }
+    let ns = if stamp > 9223372036 { stamp * 1000000 } else { stamp * 1000000000 }
+    Document {
+        agent: "crush", id: col(rows, i, 0)?, title: col(rows, i, 1)?, stamp: ns,
+        directory: dir.clone(),
+    }
+}
+
+priv fn crush_messages(mut doc: Document, turns: bsqlite.RowSet) fails { bsqlite.Error } {
+    for j in 0..turns.len() {
+        let role = conversation_role(turns, j)?
+        if role != "user" && role != "assistant" { continue }
+        add_text(mut doc, crush_text(col(turns, j, 1)?)?, role == "user")
+    }
+}
+
+priv fn crush(mut db: bsqlite.Database, dir: str, mut partial: bool) -> Vec<Document>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let created = optional_number(column_names(mut db, "sessions")?, "created_at")
+    let rows = db.query("SELECT id,coalesce(title,''),message_count,updated_at,$created,parent_session_id FROM sessions")?
+    let _ = db.query("SELECT role,parts,created_at,rowid FROM messages LIMIT 0")?
+    check_owners(mut db, rows)?
+    let messages: str = "SELECT role,CASE WHEN role IN ('user','assistant') THEN parts ELSE NULL END
+        FROM messages WHERE session_id=? ORDER BY created_at,rowid"
+    let docs: Vec<Document> = []
+    for i in 0..rows.len() {
+        if rows.cell(i, 5) is .Some(parent) && !parent.is_null() {
+            let _ = identity(rows, i, 5)?
+            continue
+        }
+        let .Some(count) = (try number(rows, i, 2)).ok() else { partial = true; continue }
+        if count < 0 { partial = true; continue }
+        if count == 0 { continue }
+        let .Some(doc) = (try crush_session(rows, i, dir)).ok() else { partial = true; continue }
+        let turns = db.query_params(messages, [bsqlite.OwnedVal.text(doc.id)])?
+        if (try crush_messages(mut doc, turns)).is_err() { partial = true; continue }
+        if doc.has_user && doc.title != "" { docs.push(move doc) }
+    }
+    docs
+}
+
+priv fn database_marker(agent: str, path: str, dir: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let main_file = signature(path, true)?
+    if main_file == "-" { fail .Io }
+    let wal = signature("$path-wal", true)?
+    let marker = "$main_file/$wal/$dir"
+    if agent == "cursor" { marker.push(signature("${parent_of(path)}/meta.json")?) }
+    marker
+}
+
+fn database_change(mut changes: Vec<Change>, agent: str, path: str, dir: str, mut pending: Map<str, str>)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let old = pending.remove(path)
+    let marker = database_marker(agent, path, dir)?
+    if old is .Some(previous) && previous == marker { return }
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let partial = false
+    let docs = if agent == "cursor" {
+        let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { fail bsqlite.Error.Io }
+        cursor_docs(mut db, dir, path, st.modified.ns)?
+    } else if agent == "antigravity" {
+        let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { fail bsqlite.Error.Io }
+        let rows = agy_db(mut db, path, st.modified.ns)?
+        if !rows.is_empty() && rows[0].directory == "" { rows[0].directory = dir.clone() }
+        move rows
+    } else if agent == "hermes" { hermes(mut db, mut partial)? }
+    else { crush(mut db, dir, mut partial)? }
+    if database_marker(agent, path, dir)? != marker { fail .Io }
+    if partial {
+        if docs.is_empty() { fail .Mismatch }
+        marker = ""
+        pending.insert_str_view(path, "")
+    }
+    changes.push(Change { path: path.clone(), marker, docs })
+}

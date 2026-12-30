@@ -1,0 +1,130 @@
+namespace fr
+
+// Rendering and hit testing use the same zero-based cell coordinates.
+@derive(Copy)
+priv struct Panel { x: u64, y: u64, w: u64, h: u64 }
+
+@derive(Copy)
+priv struct Layout {
+    results: Panel
+    preview: Panel
+}
+
+priv fn contains_cell(area: Panel, x: u64, y: u64) -> bool {
+    x >= area.x && x < area.x + area.w && y >= area.y && y < area.y + area.h
+}
+
+priv fn picker_layout(cols: u64, rows: u64, preview: bool) -> Layout {
+    let h = rows - std.num.min<u64>(6, rows)
+    let list = Panel { x: 0, y: 5, w: cols, h }
+    let pane = Panel { x: 0, y: 5, w: 0, h: 0 }
+    if preview && cols >= 116 {
+        list.w = (cols * 62 + 50) / 100
+        pane = Panel { x: list.w, y: 5, w: cols - list.w, h }
+    } else if preview && h >= 11 {
+        let below = std.num.min<u64>(12, h - 8)
+        list.h -= below
+        pane = Panel { x: 0, y: 5 + list.h, w: cols, h: below }
+    }
+    Layout { results: list, preview: pane }
+}
+
+priv fn result_at(area: Panel, top: u64, count: u64, x: u64, y: u64) -> Option<u64> {
+    if !contains_cell(area, x, y) || x == area.x || x + 1 == area.x + area.w ||
+        y < area.y + 2 || y + 1 == area.y + area.h { return .None }
+    let i = top + y - area.y - 2
+    if i < count { .Some(i) } else { .None }
+}
+
+priv fn list_offset(previous: u64, selected: u64, rows: u64, count: u64) -> u64 {
+    if rows == 0 || count <= rows { return 0 }
+    let offset = std.num.min(previous, count - rows)
+    if selected < offset { selected }
+    else if selected >= offset + rows { selected + 1 - rows }
+    else { offset }
+}
+
+priv fn panel_border(mut grid: terminal.Grid, area: Panel, title: str, color: terminal.Color) {
+    if area.w == 0 || area.h == 0 { return }
+    let rect = ui.tokens.Area.new(area.x.to_u16(), area.y.to_u16(), area.w.to_u16(), area.h.to_u16())
+    terminal.draw_box(mut grid, rect, .Rounded, terminal.style_fg(color))
+    if area.w > 2 { line(mut grid, area.x + 1, area.y, area.w - 2, title, terminal.style_fg(color)) }
+}
+
+priv fn scrollbar(mut grid: terminal.Grid, area: Panel, first: u64, height: u64,
+                  limit: u64, offset: u64, color: terminal.Color) {
+    if limit == 0 || height == 0 || area.w == 0 { return }
+    let length = height + limit
+    let pos = std.num.min(limit, offset)
+    // Round the thumb size independently of its position. Rounding both
+    // endpoints makes it grow and shrink while scrolling a fixed page.
+    let thumb = std.num.max<u64>(1, (height * height + length / 2) / length)
+    let start = std.num.min(height - thumb, (pos * height + length / 2) / length)
+    for i in start..start + thumb { line(mut grid, area.x + area.w - 1, first + i, 1, "┃", terminal.style_fg(color)) }
+}
+
+// The colors used on normal text leave the terminal's background intact.
+@derive(Copy)
+priv struct Palette {
+    foreground: terminal.Color
+    accent: terminal.Color
+    warning: terminal.Color
+    error: terminal.Color
+    success: terminal.Color
+    info: terminal.Color
+    muted: terminal.Color
+    secondary: terminal.Color
+    panel_border: terminal.Color
+    filter_selected_bg: terminal.Color
+    selected_fg: terminal.Color
+    selected_bg: terminal.Color
+    key_fg: terminal.Color = .Ansi { idx: 0 }
+    key_bg: terminal.Color
+}
+
+priv fn palette(light: bool) -> Palette {
+    if light {
+        return Palette {
+            foreground: .Default, accent: preview_rgb(160, 82, 0), warning: preview_rgb(150, 82, 0),
+            error: preview_rgb(180, 35, 45), success: preview_rgb(0, 110, 70), info: preview_rgb(0, 92, 135),
+            muted: preview_rgb(100, 105, 115), secondary: preview_rgb(60, 65, 75),
+            panel_border: preview_rgb(145, 150, 160), filter_selected_bg: preview_rgb(225, 228, 232),
+            selected_fg: preview_rgb(35, 30, 25), selected_bg: preview_rgb(255, 224, 190),
+            key_bg: preview_rgb(200, 205, 212),
+        }
+    }
+    Palette {
+        foreground: .Ansi { idx: 15 }, accent: preview_rgb(224, 150, 70), warning: preview_rgb(240, 180, 80),
+        error: .Ansi { idx: 1 }, success: .Ansi { idx: 2 }, info: .Ansi { idx: 6 },
+        muted: .Ansi { idx: 8 }, secondary: .Ansi { idx: 7 }, panel_border: preview_rgb(70, 80, 95),
+        filter_selected_bg: preview_rgb(42, 46, 54), selected_fg: .Ansi { idx: 15 },
+        selected_bg: preview_rgb(68, 52, 34), key_bg: .Ansi { idx: 7 },
+    }
+}
+
+priv fn bold(color: terminal.Color) -> terminal.Style {
+    terminal.style_full(color, .Default, terminal.ATTR_BOLD)
+}
+
+// Escape controls once. Ordinary backslashes in paths and quoted shell
+// arguments must survive display and width measurement unchanged.
+priv fn display_text(raw: str) -> str {
+    if terminal.has_term_hazard(raw) { terminal.sanitize_visible(raw) } else { raw.clone() }
+}
+
+// Measure terminal cells, keeping combining marks and emoji sequences together.
+priv fn fit_text(raw: str, width: u64) -> str {
+    if width == 0 { return "" }
+    let text = display_text(raw)
+    if text.str_width() <= width { return move text }
+    if width <= 3 { return std.text.repeat(".", width) }
+    let at = 0u64
+    let used = 0u64
+    while at < text.len() {
+        let cluster = text.cluster_at(at)
+        if used + cluster.width > width - 3 { break }
+        used += cluster.width
+        at = cluster.end
+    }
+    "${text[0..at]}..."
+}

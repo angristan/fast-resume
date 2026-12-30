@@ -1,0 +1,87 @@
+namespace fr
+
+priv fn example(mut batch: tallyho.Batch, agent: str, id: str, stamp: i64, dir: str, title: str, reply: str) {
+    let doc = Document {
+        agent: agent.clone(), id: id.clone(), directory: dir.clone(), title: title.clone(),
+        body: "$title\n$reply", stamp, turns: if agent == "codex" { 1 } else { 2 },
+    }
+    batch.documents.push(session_document("", "", doc))
+}
+
+priv fn demo(now: i64) -> tallyho.Batch {
+    let batch = tallyho.Batch {}
+    let hour = 3600000000000i64
+    example(mut batch, "codex", "00000000-0000-4000-8000-000000000001", now, "/repo/api",
+        "Review authentication", "The refresh token expires too early.\nCheck the clock skew on the API server.")
+    example(mut batch, "claude", "example", now - hour, "/repo/web",
+        "Fix layout", "Fixed the navbar on narrow screens.\nAdded a mobile regression test.")
+    example(mut batch, "opencode", "ses_a", now - 2 * hour, "/repo/db",
+        "SQL notes", "Inspect migration\nAdded a unique constraint to the users table.")
+    example(mut batch, "codex", "00000000-0000-4000-8000-000000000002", now - 24 * hour, "/repo/web",
+        "Reduce bundle size", "Moved the chart renderer into a lazy import.")
+    example(mut batch, "claude", "release", now - 48 * hour, "/repo/api",
+        "Draft release notes", "Documented the new pagination parameters.")
+    example(mut batch, "opencode", "ses_b", now - 72 * hour, "/repo/infra",
+        "Investigate slow builds", "The CI cache was missing the compiler version.")
+    move batch
+}
+
+priv fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return "$home/${tail(path, 2)}" }
+    path.clone()
+}
+
+priv fn store_override(key: str, home: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(path) = std.sys.Env.var_non_empty(key) else { return .None }
+    if path.trim().is_empty() { return .None }
+    .Some(expand_home(path, home))
+}
+
+priv fn vscode_user_dir(home: str, macos: bool) -> str {
+    if macos { return "$home/Library/Application Support/Code/User" }
+    "$home/.config/Code/User"
+}
+
+priv fn xdg(key: str, fallback: str) -> str needs { std.sys.Env } {
+    // Cache locations follow XDG strictly; agent data overrides also accept ~.
+    let path = if key == "XDG_CACHE_HOME" { std.sys.Env.var_non_empty(key) }
+        else { store_override(key, std.sys.Env.var_non_empty("HOME") ?? "") }
+    if path is .Some(value) && value.starts_with("/") { return value }
+    fallback.clone()
+}
+
+priv fn private_dir(base: str, cached: bool) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dir = "$base/fast-resume-blood"
+    if !cached {
+        try { std.sys.Fs.make_dir_all(base)? } catch { e => fail bsqlite.Error.Io }
+        // A concurrent first launch may have created it. Check the resulting
+        // entry without following a symlink, regardless of who won the race.
+        let _ = (try std.sys.Fs.create_dir_mode(dir, 448)).ok()
+    }
+    check_private_dir(dir, cached)?
+    dir
+}
+
+priv fn check_private_dir(dir: str, cached: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stat = std.sys.Fs.lstat(dir) catch {
+        e => {
+            if cached && e.kind is .NotFound { fail .NotFound }
+            fail .Io
+        }
+    }
+    if !(stat.kind is .Dir) || (stat.mode & 63) != 0 { fail .Io }
+}
+
+priv fn store_root(agent: str, home: str, data: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if agent == "codex" {
+        let codex = store_override("CODEX_HOME", home) ?? "$home/.codex"
+        return "$codex/sessions"
+    }
+    if agent == "claude" {
+        let claude = store_override("CLAUDE_CONFIG_DIR", home) ?? "$home/.claude"
+        return "$claude/projects"
+    }
+    if agent == "opencode" { return "$data/opencode/opencode.db" }
+    agent_root(agent, home, data)
+}

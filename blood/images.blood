@@ -1,0 +1,250 @@
+namespace fr
+
+@derive(Eq)
+priv struct Logo {
+    agent: str
+    x: u64
+    y: u64
+    large: bool = false
+}
+
+priv fn image_protocol(opts: Options) -> str needs { std.sys.Env } {
+    if opts.no_images { return "" }
+    if opts.image_protocol is .Some(mode) && mode != "auto" { return mode.clone() }
+    let program = std.sys.Env.var_non_empty("TERM_PROGRAM") ?? ""
+    let term = std.sys.Env.var_non_empty("TERM") ?? ""
+    if std.sys.Env.var_non_empty("KITTY_WINDOW_ID").is_some() ||
+        std.sys.Env.var_non_empty("GHOSTTY_BIN_DIR").is_some() ||
+        program.eq_ignore_ascii_case("ghostty") || program.eq_ignore_ascii_case("rex") || program == "kitty" ||
+        term == "xterm-kitty" || term == "xterm-ghostty" || term == "xterm-rex" { return "kitty" }
+    if std.sys.Env.var_non_empty("ITERM_SESSION_ID").is_some() ||
+        std.sys.Env.var_non_empty("WEZTERM_EXECUTABLE").is_some() ||
+        program.contains("iTerm") || program.contains("WezTerm") { return "iterm2" }
+    if term.contains("sixel") { return "sixel" }
+    ""
+}
+
+priv fn automatic_images(opts: Options) -> bool {
+    !opts.no_images && !(opts.image_protocol is .Some(mode) && mode != "auto")
+}
+
+// Blood ignores inherited terminal identity over SSH. A remote shell can
+// itself run inside tmux or Zellij, before any XTVERSION reply arrives.
+// We don't wrap graphics in multiplexer passthrough sequences.
+priv fn picker_caps() -> terminal.Caps needs { std.sys.Env } {
+    let caps = terminal.caps_from_env()
+    if caps.remote {
+        let term = std.sys.Env.var("TERM") ?? ""
+        if term.starts_with("tmux") || std.sys.Env.var_non_empty("TMUX").is_some() ||
+            std.sys.Env.var("ZELLIJ").is_some() || std.sys.Env.var("ZELLIJ_SESSION_NAME").is_some() ||
+            std.sys.Env.var("ZELLIJ_PANE_ID").is_some() {
+            caps.graphics_disabled = true
+        }
+    }
+    move caps
+}
+
+priv fn probe_images(caps: terminal.Caps) -> bool {
+    !caps.graphics_disabled && caps.mux is .None && !caps.in_screen
+}
+
+priv fn picker_probes(opts: Options, caps: terminal.Caps, auto_theme: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // Host already asks about synchronization, terminal identity and
+    // device attributes when automatic theme detection is on.
+    if !auto_theme { out.push_str("\x1b[?2026$$p") }
+    if automatic_images(opts) && probe_images(caps) {
+        terminal.write_caps_probe_extended(mut out, terminal.ExtendedProbeOptions {
+            xtversion: !auto_theme, da1: !auto_theme, graphics: true,
+            osc10: false, osc11: false, cursor_position: false, decrqm: false, xtgettcap: false,
+            sixel: false, explicit_width: false, notifications: false, program_status: false, kitty: false,
+        })
+    }
+    move out
+}
+
+// A DA1 reply advertising sixel can precede a positive Kitty probe.
+// Reconsider the choice as replies arrive, without delaying the first frame.
+priv fn detected_protocol(caps: terminal.Caps, hint: str) -> str {
+    if !probe_images(caps) { return "" }
+    if caps.kitty_graphics_queried || hint == "kitty" { return "kitty" }
+    if caps.from_xtversion {
+        if caps.kind is .Kitty | .Ghostty { return "kitty" }
+        if caps.kind is .ITerm2 | .WezTerm { return "iterm2" }
+    }
+    if !hint.is_empty() { return hint.clone() }
+    if caps.sixel_queried || (caps.from_xtversion && caps.sixel) { return "sixel" }
+    ""
+}
+
+// Sixel has no cell sizing. Round down to a whole six-row band to avoid
+// painting the following row. Assume 6x12 cells when pixels are unavailable.
+priv fn sixel_bands(size: terminal.Winsize, rows: u64) -> u64 {
+    let cols = size.ws_col.to_u64()
+    let lines = size.ws_row.to_u64()
+    if cols == 0 || lines == 0 || size.ws_xpixel == 0 || size.ws_ypixel == 0 { return 2 * rows }
+    let w = size.ws_xpixel.to_u64() * 2 * rows / cols
+    let h = size.ws_ypixel.to_u64() * rows / lines
+    std.num.min<u64>(10, std.num.min(w, h) / 6)
+}
+
+priv fn kitty_logo(mut out: str, id: u64, slot: u64, rows: u64, data: str, first: bool) {
+    let placement = "i=$id,p=$slot,c=${rows * 2},r=$rows,C=1,q=2"
+    if !first {
+        out.push("\x1b_Ga=p,$placement\x1b\\")
+        return
+    }
+    let start: u64 = 0
+    while start < data.len() {
+        let end = std.num.min<u64>(start + 4096, data.len())
+        let more = if end < data.len() { "1" } else { "0" }
+        let header = if start == 0 { "a=T,f=100,$placement," } else { "" }
+        out.push("\x1b_G${header}m=$more;")
+        out.push(data[start..end])
+        out.push("\x1b\\")
+        start = end
+    }
+}
+
+// Kitty sizes each placement independently, so one upload covers every size.
+priv fn logo_id(names: Vec<str>, agent: str) -> u64 {
+    for i in 0..names.len() {
+        if names[i] == agent { return 46121 + i }
+    }
+    0
+}
+
+priv fn load_logo(mut cache: Map<str, str>, protocol: str, agent: str, size: terminal.Winsize, rows: u64) -> str {
+    let bands = if protocol == "sixel" { sixel_bands(size, rows) } else { 0u64 }
+    if protocol == "sixel" && bands == 0 { return "" }
+    // Keep the full PNG for one-row Kitty placements on high-density screens.
+    // iTerm2 sends a fresh inline PNG at every occurrence.
+    let full = protocol == "kitty" || rows > 1
+    let key = if bands > 0 { "$agent.six:$bands" } else if full { "$agent.large" } else { "$agent.small" }
+    if !cache.contains(key) { cache.insert(key.clone(), embedded_logo(agent, bands, full)) }
+    move key
+}
+
+// Omit text only if each visible agent can actually display an icon.
+priv fn artwork_ready(protocol: str, tabs: Vec<AgentTab>, size: terminal.Winsize, mut cache: Map<str, str>) -> bool {
+    if protocol.is_empty() || tabs.len() < 2 { return false }
+    let names = agent_names()
+    let preview = preview_logo(picker_layout(size.ws_col.to_u64(), size.ws_row.to_u64(), true).preview, true)
+    for i in 1..tabs.len() {
+        if !names.contains(tabs[i].name) { return false }
+        for rows in [1u64, 4u64] {
+            if rows > 1 && (!preview || protocol == "kitty") { continue }
+            let key = load_logo(mut cache, protocol, tabs[i].name, size, rows)
+            let .Some(data) = cache.get_view(key) else { return false }
+            if data.is_empty() { return false }
+        }
+    }
+    true
+}
+
+priv fn logo_rows(logo: Logo) -> u64 { if logo.large { 4 } else { 1 } }
+
+priv fn logo_fits(logo: Logo, size: terminal.Winsize) -> bool {
+    let rows = logo_rows(logo)
+    logo.x < size.ws_col.to_u64() && logo.y < size.ws_row.to_u64() &&
+        logo.x + rows * 2 <= size.ws_col.to_u64() && logo.y + rows <= size.ws_row.to_u64()
+}
+
+priv fn kitty_ids(names: Vec<str>, logos: Vec<Logo>, size: terminal.Winsize) -> Set<u64> {
+    let ids = Set.new<u64>()
+    for logo in logos {
+        if logo_fits(logo, size) { let _ = ids.insert(logo_id(names, logo.agent)) }
+    }
+    move ids
+}
+
+// The encoder can print across unchanged cells or erase to the end of a
+// line. Repaint inline graphics on any row it may touch.
+priv fn inline_changed(grid: terminal.Grid, logo: Logo) -> bool {
+    for y in logo.y..logo.y + logo_rows(logo) {
+        if terminal.row_differs(grid, y) { return true }
+    }
+    false
+}
+
+// Tabs, result rows and the preview occupy stable slots while navigating.
+// Kitty placement IDs are one-based: zero would create anonymous placements.
+priv fn draw_logos(protocol: str, logos: Vec<Logo>, size: terminal.Winsize, grid: terminal.Grid,
+                   mut cache: Map<str, str>, previous: Vec<Logo> = []) -> str {
+    if protocol == "" || logos.is_empty() { return "" }
+    let names = agent_names()
+    let sent = if protocol == "kitty" { kitty_ids(names, previous, size) } else { Set.new<u64>() }
+    let out = ""
+    for i in 0..logos.len() {
+        let logo = logos[i]
+        if !logo_fits(logo, size) { continue }
+        if i < previous.len() && previous[i] == logo && (protocol == "kitty" || !inline_changed(grid, logo)) { continue }
+        let id = logo_id(names, logo.agent)
+        if id == 0 { continue }
+        let rows = logo_rows(logo)
+        let key = load_logo(mut cache, protocol, logo.agent, size, rows)
+        let .Some(data) = cache.get_view(key) else { continue }
+        if data.is_empty() { continue }
+        if out.is_empty() { out.push("\x1b7") }
+        out.push("\x1b[${logo.y + 1};${logo.x + 1}H")
+        if protocol == "kitty" {
+            kitty_logo(mut out, id, i + 1, rows, data, sent.insert(id))
+        } else if protocol == "iterm2" {
+            out.push("\x1b]1337;File=inline=1;width=${rows * 2};height=$rows;preserveAspectRatio=1:$data\x07")
+        } else if protocol == "sixel" {
+            out.push("\x1bP0;1;0q$data\x1b\\")
+        }
+    }
+    if !out.is_empty() { out.push("\x1b8") }
+    out
+}
+
+priv fn clear_kitty(logos: Vec<Logo>, size: terminal.Winsize, next: Vec<Logo> = []) -> str {
+    let names = agent_names()
+    let keep = kitty_ids(names, next, size)
+    let deleted = Set.new<u64>()
+    let out = ""
+    for i in 0..logos.len() {
+        let logo = logos[i]
+        if i < next.len() && next[i] == logo { continue }
+        let id = logo_id(names, logo.agent)
+        if id == 0 { continue }
+        // Lowercase i deletes just this placement. Free the PNG once
+        // the last placement disappears, including on resize and exit.
+        if keep.contains(id) { out.push("\x1b_Ga=d,d=i,i=$id,p=${i + 1},q=2\x1b\\") }
+        else if deleted.insert(id) { out.push("\x1b_Ga=d,d=I,i=$id,q=2\x1b\\") }
+    }
+    out
+}
+
+priv fn clear_logos(protocol: str, logos: Vec<Logo>, size: terminal.Winsize, screen: terminal.Screen,
+                   next: Vec<Logo> = []) -> str {
+    if protocol == "" || logos.is_empty() || logos == next { return "" }
+    if protocol == "kitty" { return clear_kitty(logos, size, next) }
+
+    // Restore the old background before the text diff. When scrolling
+    // keeps the same row selected the encoder can skip its logo cells.
+    // Save and restore the cursor and pen together around these writes.
+    let cols = std.num.min(screen.grid.cols, size.ws_col.to_u64())
+    let lines = std.num.min(screen.grid.rows, size.ws_row.to_u64())
+    let pen = terminal.new_encoder(false)
+    terminal.encoder_follow(mut pen, screen.look)
+    let out = std.bytes.Bytes.new()
+    for i in 0..logos.len() {
+        let logo = logos[i]
+        if i < next.len() && next[i] == logo { continue }
+        if logo.x >= cols || logo.y >= lines { continue }
+        let rows = logo_rows(logo)
+        let width = std.num.min(rows * 2, cols - logo.x)
+        if out.is_empty() { out.push_str("\x1b7") }
+        for y in logo.y..std.num.min(logo.y + rows, lines) {
+            let bg = terminal.unpack_bg(terminal.front_cell(screen.grid, logo.x, y).b)
+            terminal.write_sgr(mut pen, terminal.blank_cell().a, terminal.pack_cell_b(.Default, bg), mut out)
+            out.push_str("\x1b[${y + 1};${logo.x + 1}H")
+            if pen.bce || bg is .Default { out.push_str("\x1b[${width}X") }
+            else { out.push_str(std.text.repeat(" ", width)) }
+        }
+    }
+    if !out.is_empty() { out.push_str("\x1b8") }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

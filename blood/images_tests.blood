@@ -1,0 +1,174 @@
+namespace fr
+
+test "image detection honors explicit choices and nonempty terminal hints" {
+    provide { std.sys.Env.Test } {
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr", "0", []) else { assert false; return }
+        assert image_protocol(opts) == ""
+        std.sys.Env.Test.set("TERM", "xterm-256color")
+        std.sys.Env.Test.set("TERM_PROGRAM", "rex")
+        assert image_protocol(opts) == "kitty"
+        std.sys.Env.Test.unset("TERM_PROGRAM")
+        assert image_protocol(opts) == ""
+        std.sys.Env.Test.set("TERM", "xterm-rex")
+        assert image_protocol(opts) == "kitty"
+        std.sys.Env.Test.set("TERM", "xterm-sixel")
+        std.sys.Env.Test.set("KITTY_WINDOW_ID", "")
+        assert image_protocol(opts) == "sixel"
+        std.sys.Env.Test.set("WEZTERM_EXECUTABLE", "wezterm")
+        assert image_protocol(opts) == "iterm2"
+        std.sys.Env.Test.set("TERM_PROGRAM", "Ghostty")
+        assert image_protocol(opts) == "kitty"
+        std.sys.Env.Test.unset("TERM_PROGRAM")
+        std.sys.Env.Test.set("GHOSTTY_BIN_DIR", "/bin")
+        assert image_protocol(opts) == "kitty"
+        opts.image_protocol = .Some("iterm2")
+        assert image_protocol(opts) == "iterm2"
+        opts.no_images = true
+        assert image_protocol(opts) == ""
+    }
+}
+
+test "sixel sizes fit both axes in whole bands" {
+    let size = terminal.Winsize { ws_col: 120, ws_row: 48, ws_xpixel: 1080, ws_ypixel: 816 }
+    assert sixel_bands(size, 1) == 2
+    assert sixel_bands(size, 4) == 10
+    size.ws_xpixel = 720
+    assert sixel_bands(size, 4) == 8
+    size.ws_xpixel = 0
+    assert sixel_bands(size, 1) == 2
+}
+
+test "logo placements share Kitty uploads and erase only their own area" {
+    let size = terminal.winsize_cells(80, 24)
+    let grid = terminal.new_grid(80, 24)
+    let logos: Vec<Logo> = [Logo { agent: "pi", x: 0, y: 1 }, Logo { agent: "pi", x: 2, y: 3 },
+        Logo { agent: "pi", x: 72, y: 4, large: true }]
+    let id = logo_id(agent_names(), "pi")
+    let cache = Map.new<str, str>()
+    cache.insert("pi.large", "ZGVm")
+    let tabs: Vec<AgentTab> = [AgentTab { name: "All", badge: "All" }, AgentTab { name: "pi", badge: "pi" }]
+    assert artwork_ready("kitty", tabs, terminal.winsize_cells(150, 30), mut cache)
+    let out = draw_logos("kitty", logos, size, grid, mut cache)
+    assert cache.len() == 1
+    assert out.starts_with("\x1b7\x1b[2;1H\x1b_Ga=T,f=100,i=$id,p=1,c=2,r=1,C=1,q=2,m=0;ZGVm\x1b\\")
+    assert out.contains("\x1b[4;3H\x1b_Ga=p,i=$id,p=2,c=2,r=1,")
+    assert out.contains("\x1b[5;73H\x1b_Ga=p,i=$id,p=3,c=8,r=4,")
+    assert out.ends_with("\x1b8")
+    assert clear_kitty(logos, size) == "\x1b_Ga=d,d=I,i=$id,q=2\x1b\\"
+    cache.insert("pi.small", "YWJj")
+    assert draw_logos("iterm2", logos, size, grid, mut cache).contains("width=2;height=1;preserveAspectRatio=1:YWJj\x07")
+    assert draw_logos("iterm2", logos, size, grid, mut cache).contains("width=8;height=4;preserveAspectRatio=1:ZGVm\x07")
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 80, 24)
+    assert clear_logos("iterm2", logos, size, screen).ends_with("\x1b[8;73H\x1b[8X\x1b8")
+    assert draw_logos("", logos, size, grid, mut cache) == ""
+    assert draw_logos("kitty", [Logo { agent: "../bad", x: 0, y: 0 },
+        Logo { agent: "pi", x: 79, y: 1 }], size, grid, mut cache) == ""
+    cache.insert("pi.six:2", "#1~~")
+    assert draw_logos("sixel", [logos[0].clone()], size, grid, mut cache) == "\x1b7\x1b[2;1H\x1bP0;1;0q#1~~\x1b\\\x1b8"
+}
+
+test "Kitty chunks base64 on a four-byte boundary" {
+    let out = ""
+    kitty_logo(mut out, 9, 1, 4, std.text.repeat("A", 4100), true)
+    assert out.contains("m=1;")
+    assert out.ends_with("\x1b\\\x1b_Gm=0;AAAA\x1b\\")
+}
+
+test "Kitty updates one preview and releases an agent after its final placement" {
+    let size = terminal.winsize_cells(80, 24)
+    let grid = terminal.new_grid(80, 24)
+    let old: Vec<Logo> = [Logo { agent: "pi", x: 0, y: 1 }, Logo { agent: "codex", x: 2, y: 3 },
+        Logo { agent: "pi", x: 72, y: 4, large: true }]
+    let next = old.clone()
+    next[2].agent = "codex"
+    let pi = logo_id(agent_names(), "pi")
+    let codex = logo_id(agent_names(), "codex")
+    let cache = Map.new<str, str>()
+    cache.insert("pi.large", "YWJj")
+    cache.insert("codex.large", "ZGVm")
+    assert clear_kitty(old, size, next) == "\x1b_Ga=d,d=i,i=$pi,p=3,q=2\x1b\\"
+    assert draw_logos("kitty", next, size, grid, mut cache, old) ==
+        "\x1b7\x1b[5;73H\x1b_Ga=p,i=$codex,p=3,c=8,r=4,C=1,q=2\x1b\\\x1b8"
+    assert clear_kitty(next, size, next) == ""
+    assert draw_logos("kitty", next, size, grid, mut cache, next) == ""
+    let first: Vec<Logo> = [old[0].clone()]
+    assert clear_kitty(next, size, first) == "\x1b_Ga=d,d=I,i=$codex,q=2\x1b\\"
+    assert draw_logos("kitty", next, size, grid, mut cache, first).contains("a=T,f=100,i=$codex,p=2,")
+}
+
+test "inline graphics follow damage anywhere on their row" {
+    let size = terminal.winsize_cells(80, 24)
+    let grid = terminal.new_grid(80, 24)
+    let logos: Vec<Logo> = [Logo { agent: "pi", x: 3, y: 7 }, Logo { agent: "pi", x: 3, y: 8 }]
+    let cache = Map.new<str, str>()
+    cache.insert("pi.small", "YWJj")
+    cache.insert("pi.six:2", "#1~~")
+    terminal.commit(mut grid)
+    assert draw_logos("sixel", logos, size, grid, mut cache, logos) == ""
+    line(mut grid, 1, 8, 1, " ", terminal.style_fg_bg(.Default, terminal.rgb(1, 2, 3)))
+    assert draw_logos("sixel", logos, size, grid, mut cache, logos) == "\x1b7\x1b[9;4H\x1bP0;1;0q#1~~\x1b\\\x1b8"
+    assert draw_logos("iterm2", logos, size, grid, mut cache, logos) ==
+        "\x1b7\x1b[9;4H\x1b]1337;File=inline=1;width=2;height=1;preserveAspectRatio=1:YWJj\x07\x1b8"
+}
+
+test "replacing an inline logo preserves the selected row background" {
+    let size = terminal.winsize_cells(80, 24)
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 80, 24)
+    let old: Vec<Logo> = [Logo { agent: "pi", x: 3, y: 7 }]
+    let next: Vec<Logo> = [Logo { agent: "codex", x: 3, y: 7 }]
+    line(mut screen.grid, 3, 7, 2, "  ", terminal.style_fg_bg(.Default, terminal.rgb(1, 2, 3)))
+    terminal.commit(mut screen.grid)
+    assert clear_logos("iterm2", old, size, screen, old) == ""
+    let prefix = "\x1b7\x1b[0;48;2;1;2;3m\x1b[8;4H"
+    screen.look.bce = true
+    assert clear_logos("sixel", old, size, screen, next) == "${prefix}\x1b[2X\x1b8"
+    screen.look.bce = false
+    assert clear_logos("iterm2", old, size, screen, next) == "$prefix  \x1b8"
+}
+
+test "every agent has both PNG sizes and ten printable sixel variants" {
+    let names = agent_names()
+    assert names.len() == 14
+    for name in names {
+        let small = embedded_logo(name, 0, false)
+        let large = embedded_logo(name, 0, true)
+        assert small.starts_with("iVBORw0KGgo")
+        assert large.starts_with("iVBORw0KGgo")
+        assert small != large
+        for band in 1..=10 {
+            let line = embedded_logo(name, band, false)
+            assert line.starts_with("#")
+            for c: u32 in line.chars() { assert c >= 32 && c <= 126 }
+        }
+        assert embedded_logo(name, 11, true).is_empty()
+    }
+    assert embedded_logo("../bad", 0, false).is_empty()
+}
+
+test "automatic artwork accepts only complete affirmative graphics replies" {
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 80, 24)
+    screen.keys.options.max_string_bytes = 4096
+    for reply in ["\x1b[?4c", "\x1b[?62;;4c", "\x1b_Gi=1;OK\x1b\\", "\x1b_Gi=31337;EINVAL\x1b\\",
+                  "\x1b_Gi=31337,i=1;OK\x1b\\", "\x1b_Gi=31337;OK"] {
+        screen.keys_from_start()
+        let _ = picker_event(mut screen, reply)
+        assert detected_protocol(screen.caps, "") == ""
+    }
+    screen.keys_from_start()
+    let _ = picker_event(mut screen, b"\x1b\\")
+    assert detected_protocol(screen.caps, "") == "kitty"
+    screen.caps.in_screen = true
+    assert detected_protocol(screen.caps, "") == ""
+}
+
+test "device attributes select sixel only when stronger hints are absent" {
+    let screen = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 80, 24)
+    screen.keys_from_start()
+    let _ = picker_event(mut screen, b"\x1b[?62;4;9c")
+    assert detected_protocol(screen.caps, "") == "sixel"
+    assert detected_protocol(screen.caps, "iterm2") == "iterm2"
+    assert detected_protocol(screen.caps, "kitty") == "kitty"
+    screen.keys_from_start()
+    let _ = picker_event(mut screen, b"\x1b_Gi=31337;OK\x1b\\")
+    assert detected_protocol(screen.caps, "iterm2") == "kitty"
+}

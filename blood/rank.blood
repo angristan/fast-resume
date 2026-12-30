@@ -1,0 +1,59 @@
+namespace fr
+
+fn summary(entry: Entry, yolo: bool) -> Summary {
+    Summary {
+        agent: entry.agent.clone(), id: entry.id.clone(), directory: entry.directory.clone(),
+        timestamp: summary_timestamp(entry.stamp),
+        title: entry.title.clone(), message_count: entry.turns,
+        resume_command: command(entry.agent, entry.id, entry.directory, yolo),
+    }
+}
+
+// CLI pages consume their entries. Only the picker keeps its selection.
+priv fn into_summary(move entry: Entry, yolo: bool) -> Summary {
+    let argv = command(entry.agent, entry.id, entry.directory, yolo)
+    Summary {
+        agent: move entry.agent, id: move entry.id, directory: move entry.directory,
+        timestamp: summary_timestamp(entry.stamp),
+        title: move entry.title, message_count: entry.turns,
+        resume_command: move argv,
+    }
+}
+
+fn page_limit(opts: Options, total: u64) -> u64 {
+    if opts.all { total - std.num.min<u64>(opts.offset ?? 0, total) } else { opts.limit ?? 50 }
+}
+
+fn query_error(e: tallyho.Error) -> str {
+    match e {
+        .Invalid => "Invalid search expression",
+        .Limit => "Search exceeds the Tallyho query limit",
+        .Corrupt => "Corrupt Tallyho index",
+        .Unsupported => "Unsupported Tallyho index",
+        .Io => "Tallyho I/O error",
+        .Missing => "Missing Tallyho index",
+        .Uncertain => "Could not confirm Tallyho commit",
+    }
+}
+
+// A retained transcript can predate a restrictive context, including while
+// the picker is still refreshing. Check only an inherited Codex bypass, at
+// command construction time. Never open or parse the transcript here.
+priv fn resume_bypass(entry: Entry, explicit: bool) -> bool needs { std.sys.Fs } {
+    if explicit { return true }
+    if !entry.yolo || entry.agent != "codex" { return entry.yolo }
+    let .Ok(current) = try signature(entry.path, true) else { return false }
+    current != "-" && entry.marker.starts_with("$CODEX_VERSION$current:")
+}
+
+fn results(sessions: Sessions, opts: Options, now: i64) -> Output needs { std.sys.Clock, std.sys.Fs } fails { tallyho.Error } {
+    let offset = opts.offset ?? 0
+    let size = if opts.all { std.u64.MAX } else { opts.limit ?? 50 }
+    let found = rank(sessions, opts, opts.query.clone() ?? "", now, offset, size)?
+    let items: Vec<Summary> = Vec.with_capacity(found.hits.len())
+    for entry in move found.hits {
+        let yolo = resume_bypass(entry, opts.yolo)
+        items.push(into_summary(move entry, yolo))
+    }
+    page(move items, found.total, offset, page_limit(opts, found.total))
+}

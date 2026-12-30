@@ -1,0 +1,373 @@
+namespace fr
+
+struct Change {
+    path: str
+    marker: str
+    docs: Vec<Document>
+}
+
+priv struct ScannedDir {
+    path: str
+    before: std.sys.Stat
+    root: bool
+}
+
+// A configured store root can be a symlink. Never follow a symlink
+// discovered beneath that root. Recheck the target of the root itself.
+priv fn directory_stat(path: str, root: bool) -> std.sys.Stat needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stat = std.sys.Fs.lstat(path) catch { _ => fail .Io }
+    if root && stat.kind is .Symlink {
+        let target = std.sys.Fs.resolve(path) catch { _ => fail .Io }
+        return std.sys.Fs.lstat(target) catch { _ => fail .Io }
+    }
+    stat
+}
+
+priv fn check_directory(path: str, before: std.sys.Stat, root: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let after = directory_stat(path, root)?
+    if !(after.kind is .Dir) || before.file_id() != after.file_id() ||
+        before.changed.ns != after.changed.ns || before.modified.ns != after.modified.ns { fail .Io }
+}
+
+// A later sibling can lose a transcript to an already visited directory.
+// Validate the whole traversal before trusting any apparent deletions.
+priv fn check_directories(dirs: Vec<ScannedDir>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for dir in dirs { check_directory(dir.path, dir.before, dir.root)? }
+}
+
+// Keep the directory we stat pinned through enumeration. list_dir on a
+// descriptor would silently skip non-UTF-8 names, making deletion unsafe.
+priv fn directory_entries(dir: std.os.DirFd) -> Vec<std.sys.DirEntry>
+    needs { std.os.Libc } fails { bsqlite.Error } {
+    let entries: Vec<std.sys.DirEntry> = []
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let raw = std.sys.zero_stat()
+    loop {
+        if !(cursor.read_chunk(dir, mut buf, 32768) catch { _ => fail .Io }) { break }
+        loop {
+            let .Some(d) = cursor.next_in_chunk(buf) catch { _ => fail .Io } else { break }
+            let name = std.bytes.to_str(buf.view_range(d.name_off, d.name_off + d.name_len)) catch { _ => fail .Io }
+            let kind: std.sys.FileKind = if d.dtype == 4 { .Dir } else if d.dtype == 8 { .File }
+            else if d.dtype == 0 {
+                dir.fstatat_in(buf, d.name_off, d.name_len, mut raw, std.os.AT_SYMLINK_NOFOLLOW) catch { _ => fail .Io }
+                std.sys.stat_meta(raw).kind
+            } else { fail .Io }
+            entries.push(std.sys.DirEntry { name: move name, kind })
+        }
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    move entries
+}
+
+// A malformed title with a known owner affects only that transcript.
+// Without a trustworthy entries array or owner, defer the whole project.
+priv fn project_titles(data: str, mut project: Map<str, str>, mut invalid: Set<str>) fails { bsqlite.Error } {
+    let index = parse_row(data)?
+    let .Some(rows) = index.get_view("entries") else { fail bsqlite.Error.Mismatch }
+    if !rows.is_array() { fail .Mismatch }
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { fail bsqlite.Error.Mismatch }
+        let id = adapter_tag(row, "sessionId")?
+        let title = try {
+            let custom = strict_field(row, "customTitle")?.trim()
+            let summary = strict_field(row, "summary")?.trim()
+            if custom == "" { move summary } else { move custom }
+        } catch {
+            e => {
+                if id == "" { fail e }
+                let _ = invalid.insert_str_view(id)
+                continue
+            },
+        }
+        if id != "" && title != "" { project.insert(move id, move title) }
+    }
+}
+
+priv fn scan_tree(mut changes: Vec<Change>, agent: str, dir: str, fd: std.os.DirFd, mut pending: Map<str, str>,
+    titles: Map<str, str>, title_marker: str, depth: u64, mut incomplete: bool, mut dirs: Vec<ScannedDir>,
+    isolate_titles: bool = false)
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let before = std.sys.stat_meta(fd.borrow().fstat() catch { _ => fail .Io })
+    let entries = directory_entries(fd)?
+    let project = Map.new<str, str>()
+    let invalid = Set.new<str>()
+    let index = "$dir/sessions-index.json"
+    let project_marker = if agent == "claude" { signature(index)? } else { "" }
+    let project_valid = true
+    if agent == "claude" && project_marker != "-" {
+        try {
+            project_titles(title_text(index, project_marker)?, mut project, mut invalid)?
+        } catch {
+            bsqlite.Error.Mismatch => { project_valid = false },
+            e => fail e,
+        }
+        if !project_valid || invalid.len() != 0 {
+            if !isolate_titles { fail .Mismatch }
+            incomplete = true
+        }
+    }
+    // Reuse both buffers on the unchanged path. Only changed files need
+    // owned strings that outlive this iteration.
+    let path = ""
+    let marker = ""
+    let edits: Vec<CodexEdit> = []
+    for entry in entries {
+        std.text.clear(mut path)
+        std.text.reserve(mut path, dir.len() + 1 + entry.name.len())
+        path.push(dir)
+        path.push("/")
+        path.push(entry.name)
+        if entry.kind is .Dir {
+            if pending.contains(path) { fail bsqlite.Error.Io }
+            if entry.name == "subagents" || (agent == "claude" && depth > 0) { continue }
+            if depth >= 64 { fail bsqlite.Error.ResourceLimit }
+            flush_codex(mut edits, titles, mut changes, mut incomplete)?
+            let child = fd.open_dir_at_nofollow(entry.name) catch { _ => fail .Io }
+            defer std.os.DirFd.close_quiet(move child)
+            scan_tree(mut changes, agent, path, child, mut pending, titles, title_marker, depth + 1,
+                      mut incomplete, mut dirs, isolate_titles)?
+            continue
+        }
+        if !(entry.kind is .File) { fail bsqlite.Error.Io }
+        if agent == "claude" && depth != 1 { continue }
+        if !entry.name.ends_with(".jsonl") || entry.name.starts_with("agent-") { continue }
+        let previous = pending.remove(path)
+        if !project_valid || (invalid.len() != 0 && invalid.contains(prefix(entry.name, entry.name.len - 6))) { continue }
+        let raw = fd.fstatat(entry.name, std.os.AT_SYMLINK_NOFOLLOW) catch { _ => fail .Io }
+        let stat = std.sys.stat_meta(raw)
+        if !(stat.kind is .File) { fail .Io }
+        std.text.clear(mut marker)
+        std.text.push_i64(mut marker, stat.modified.ns)
+        marker.push(":")
+        std.text.push_u64(mut marker, stat.len)
+        marker.push(":")
+        if agent == "codex" {
+            std.text.push_i64(mut marker, stat.changed.ns)
+            marker.push(":")
+        }
+        marker.push(title_marker)
+        marker.push(":")
+        marker.push(project_marker)
+        let sidecar = if agent == "claude" { "${prefix(path, path.len - 6)}/custom-title.json" } else { "" }
+        let sidecar_marker = if sidecar == "" { "" } else { signature(sidecar)? }
+        marker.push(sidecar_marker)
+        let indexed = previous.is_some()
+        if previous.unwrap_or("") == marker { continue }
+        if agent == "codex" {
+            queue_codex(mut edits, CodexEdit { stat, path: std.mem.take(mut path), marker: std.mem.take(mut marker), indexed },
+                        titles, mut changes, mut incomplete)?
+            continue
+        }
+        record_transcript(mut changes, agent, entry.name, stat, std.mem.take(mut path), std.mem.take(mut marker),
+                          indexed, titles, project, sidecar, sidecar_marker, mut incomplete) catch {
+            bsqlite.Error.Mismatch => {
+                if !isolate_titles { fail .Mismatch }
+                incomplete = true
+            },
+            e => fail e,
+        }
+        if sidecar != "" && signature(sidecar)? != sidecar_marker { fail .Io }
+    }
+    flush_codex(mut edits, titles, mut changes, mut incomplete)?
+    if agent == "claude" && signature(index)? != project_marker { fail .Io }
+    dirs.push(ScannedDir { path: dir.clone(), before, root: depth == 0 })
+}
+
+priv fn same_regular(before: std.sys.Stat, after: std.sys.Stat) -> bool {
+    after.kind is .File && before.file_id() == after.file_id() && before.mode == after.mode
+}
+
+// None means the same regular file grew. Only transcripts can defer a
+// growing input; a changing title index invalidates all dependent markers.
+priv fn stable_text(path: str, before: std.sys.Stat) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !(before.kind is .File) { fail .Io }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail .Io }
+    defer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd) catch { e => fail .Io }
+    if !same_regular(before, opened) { fail .Io }
+    let read = try std.sys.Fs.read_regular_bounded_fd(fd, before.len)
+    let after = std.sys.Fs.lstat(path) catch { e => fail .Io }
+    if !same_regular(before, after) { fail .Io }
+    if after.len > before.len && before.file_id().is_some() {
+        if read is .Err(e) && !(e.kind is .Invalid) { fail .Io }
+        return .None
+    }
+    let .Ok(bytes) = move read else { fail .Io }
+    if bytes.len() != before.len || after.len != before.len || after.changed.ns != before.changed.ns ||
+       after.modified.ns != before.modified.ns { fail .Io }
+    let text = std.bytes.Bytes.into_str(move bytes) catch { _ => fail .Mismatch }
+    .Some(move text)
+}
+
+priv fn title_text(path: str, marker: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let before = std.sys.Fs.lstat(path) catch { e => fail .Io }
+    if "${before.modified.ns}:${before.len}" != marker { fail .Io }
+    let .Some(text) = stable_text(path, before)? else { fail .Io }
+    move text
+}
+
+priv fn record_transcript(mut changes: Vec<Change>, agent: str, name: str, stat: std.sys.Stat, move path: str, move marker: str,
+                          indexed: bool, titles: Map<str, str>, project: Map<str, str>,
+                          sidecar: str, sidecar_marker: str, mut incomplete: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(data) = stable_text(path, stat) catch {
+        bsqlite.Error.Mismatch => { incomplete = true; return },
+        e => fail e,
+    } else { incomplete = true; return }
+    // A torn or empty transcript cannot supersede the last complete document.
+    // A subagent marker can remove a cached session only in a clean file.
+    let parsed = transcript(agent, name, stat.modified.ns, data, true)
+    if parsed is .Hidden {
+        if indexed { changes.push(Change { path: move path, marker: move marker, docs: [] }) }
+        return
+    }
+    let .Parsed(doc) = move parsed else { incomplete = true; return }
+    if titles.get_view(doc.id) is .Some(title) { doc.title = trim_title(title, 80, false) }
+    if !doc.renamed && project.lookup(doc.id) is .Some(title) { doc.title = move title }
+    if sidecar != "" && sidecar_marker != "-" {
+        let row = parse_row(title_text(sidecar, sidecar_marker)?)?
+        let title = adapter_tag(row, "customTitle")?.trim()
+        if title != "" { doc.title = move title }
+    }
+    if doc.title.len() > 100 || doc.title.trim_view().len() != doc.title.len() {
+        doc.title = short_title(doc.title)
+    }
+    changes.push(Change { path: move path, marker: move marker, docs: [doc] })
+}
+
+priv fn codex_titles(dir: str, mut titles: Map<str, str>) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path = "${parent_of(dir)}/session_index.jsonl"
+    let marker = signature(path)?
+    if marker != "-" {
+        let index = title_text(path, marker)?
+        for line in index.lines_views() {
+            if line.trim_view() == "" { continue }
+            let row = parse_row(line)?
+            let id = adapter_tag(row, "id")?
+            let title = strict_field(row, "thread_name")?.trim()
+            if id != "" && title != "" { titles.insert(move id, move title) }
+        }
+    }
+    marker
+}
+
+// Standalone validation reports invalid title data. Refresh can isolate
+// those failures because it preserves cached rows on an incomplete scan.
+priv fn scan(mut changes: Vec<Change>, agent: str, dir: str, mut pending: Map<str, str>, mut incomplete: bool,
+        isolate_titles: bool = false)
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let titles = Map.new<str, str>()
+    let marker = ""
+    if agent == "codex" {
+        marker = codex_titles(dir, mut titles)?
+    }
+    let dirs: Vec<ScannedDir> = []
+    let fd = std.os.DirFd.open_dir(dir) catch { _ => fail .Io }
+    defer std.os.DirFd.close_quiet(move fd)
+    scan_tree(mut changes, agent, dir, fd, mut pending, titles, marker, 0, mut incomplete, mut dirs, isolate_titles)?
+    check_directories(dirs)?
+    if agent == "codex" && signature("${parent_of(dir)}/session_index.jsonl")? != marker { fail .Io }
+}
+
+// Database and WAL change times catch writes that restore size and mtime.
+priv fn opencode_marker(path: str, main_file: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    "opencode-v4:$main_file/${signature("$path-wal", true)?}"
+}
+
+// Only one OpenCode layout can be authoritative during a scan. If the
+// selected layout changes under us, retry on the next refresh.
+priv fn scan_opencode(mut changes: Vec<Change>, path: str, fixture: bool, mut pending: Map<str, str>,
+                      mut incomplete: bool, rebuild: bool, inventories: Map<str, str> = Map.new())
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let previous = pending.remove(path)
+    let main_file = signature(path, true)?
+    if main_file == "-" {
+        if fixture {
+            if previous.is_some() { fail .Io }
+            return
+        }
+        let legacy = "${parent_of(path)}/storage"
+        if !exists("$legacy/session")? { fail .Io }
+        let before = changes.len()
+        legacy_opencode(mut changes, legacy, mut pending, mut incomplete, rebuild || previous.is_some(), inventories)?
+        if previous.is_some() {
+            let populated = for i in before..changes.len() {
+                if !changes[i].docs.is_empty() { break true }
+            } else { false }
+            if !populated { fail .Mismatch }
+        }
+        if !exists("$legacy/session")? || signature(path)? != "-" { fail .Io }
+        if previous.is_some() {
+            changes.push(Change { path: path.clone(), marker: "", docs: [] })
+        }
+        return
+    }
+    let marker = opencode_marker(path, main_file)?
+    if previous is .Some(old) && old == marker { return }
+    let partial = false
+    let docs = opencode(path, mut partial)?
+    if marker != opencode_marker(path, signature(path, true)?)? { fail .Io }
+    if !fixture && !pending.is_empty() && docs.is_empty() { fail .Mismatch }
+    if partial {
+        // Only incremental upserts are safe. Keep all unwritten keys at this
+        // path (including apparent deletions) until a complete retry. A legacy
+        // tree cannot be replaced by a partial database at the same root.
+        if rebuild || docs.is_empty() || (!fixture && !pending.is_empty()) { fail .Mismatch }
+        incomplete = true
+        marker = ""
+        pending.insert_str_view(path, "")
+    }
+    changes.push(Change { path: path.clone(), marker, docs })
+}
+
+// An empty agent selects the combined fixture tree. Live stores are
+// refreshed independently so an unavailable agent cannot erase another.
+// On return, pending contains paths whose unwritten documents must survive.
+priv fn collect_changes(root: str, agent: str, mut pending: Map<str, str>, move batches: Vec<MarkBatch>,
+                        legacy: Map<str, str>, replacing: bool, rebuild: bool, mut incomplete: bool) -> Vec<Change>
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let changes: Vec<Change> = []
+    if agent == "" {
+        scan(mut changes, "codex", "$root/.codex/sessions", mut pending, mut incomplete)?
+        scan(mut changes, "claude", "$root/.claude/projects", mut pending, mut incomplete, true)?
+        scan_opencode(mut changes, "$root/.local/share/opencode/opencode.db", true, mut pending, mut incomplete, rebuild)?
+    } else if agent == "codex" && !rebuild && !batches.is_empty() {
+        incremental_codex(root, file_marks(move batches), mut pending, mut changes, mut incomplete)?
+    } else if agent == "codex" || agent == "claude" {
+        scan(mut changes, agent, root, mut pending, mut incomplete, true)?
+    } else if agent == "opencode" {
+        scan_opencode(mut changes, root, false, mut pending, mut incomplete, rebuild, legacy)?
+    } else {
+        scan_agent(mut changes, agent, root, mut pending, mut incomplete, rebuild)?
+    }
+    if agent != "opencode" && !pending.is_empty() && !exists(root)? { fail .Io }
+    // An ordinary file can replace a directory between scans. Enumerating
+    // its parent succeeds, but ENOTDIR below it does not prove a deletion.
+    // Probe only paths left over after discovery, including packed Codex.
+    if agent != "crush" && !pending.is_empty() {
+        let blocked: Vec<str> = []
+        let prefix = if agent == "opencode" { "${parent_of(root)}/storage/session/" } else { "$root/" }
+        for path in pending.keys_view() {
+            if !path.starts_with(prefix) { continue }
+            if (try std.sys.Fs.lstat(path)) is .Err(e) && !(e.kind is .NotFound) {
+                if agent == "opencode" { fail .Io }
+                blocked.push(path.clone())
+            }
+        }
+        for path in blocked {
+            incomplete = true
+            let _ = pending.remove(path)
+        }
+    }
+    // A skipped file may be a renamed session. Keep missing paths until a
+    // complete scan, and never attach an old store's entries to a new root.
+    if incomplete {
+        if replacing { fail .Mismatch }
+        return changes
+    }
+    for stale in pending.keys_view() {
+        changes.push(Change { path: stale.clone(), marker: "", docs: [] })
+    }
+    pending = Map.new<str, str>()
+    changes
+}

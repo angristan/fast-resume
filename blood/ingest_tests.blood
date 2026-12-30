@@ -1,0 +1,182 @@
+namespace fr
+
+test "maintenance skips a single full publication and allows incremental and progressive merges" {
+    let eight = tallyho.Stats { generation: 18, segments: 8, documents: 20000, bytes: 900000 }
+    assert !merge_due(10, eight, false)
+    assert merge_due(11, eight, false)
+    assert merge_due(10, eight, true)
+    eight.segments = 7
+    assert !merge_due(17, eight, true)
+}
+
+test "an empty retry marker wins for a shared database path in either order" {
+    let path = "/synthetic/opencode.db"
+    let sources = Sources { schema: 6, roots: [tallyho.Field { name: "opencode", value: path.clone() }] }
+    for first in [true, false] {
+        let batch = tallyho.Batch {}
+        for id in ["a", "b"] {
+            let marker = if (id == "a") == first { "" } else { "previous" }
+            let doc = Document { agent: "opencode", id: id.clone(), stamp: 1 }
+            batch.documents.push(session_document(path.clone(), move marker, move doc))
+        }
+        let index = tallyho.in_memory(batch)?
+        defer tallyho.close(move index)
+        let groups = marker_run(index, sources, false, false, 0, tallyho.stats(index).segments, 0)?
+        let .Some(group) = groups.remove("opencode") else { fail bsqlite.Error.Mismatch }
+        assert group.paths.len() == 1
+        assert group.paths.lookup(path) is .Some("")
+    }
+}
+
+priv fn append_changes(mut batch: tallyho.Batch, mut checks: Map<str, StoreChanges>,
+                       index: tallyho.Index, move markers: StoreMarkers, agent: str, root: str,
+                       previous: str, rebuild: bool) -> bool needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let job = prepare_scan(move markers, agent, root, previous)
+    scan_store(mut job, rebuild, false)
+    if job.error is .Some(e) { fail e }
+    let sources = Sources { schema: 6 }
+    let dirty = false
+    stage_store(mut batch, mut checks, index, move job, rebuild, mut sources, mut dirty)?
+}
+
+test "a changed transcript cannot reuse an unchanged session ID" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-duplicate")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "sessions")?
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let row = r#"{"type":"event_msg","payload":{"type":"user_message","message":"First prompt"}}"#
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(row)
+        std.sys.Fs.write_atomic("$root/first-same.jsonl", bytes.view_of())?
+        let empty = tallyho.empty()
+        defer tallyho.close(move empty)
+        let batch = tallyho.Batch {}
+        let checks = Map.new<str, StoreChanges>()
+        let _ = append_changes(mut batch, mut checks, empty, StoreMarkers {}, "codex", root, "", false)?
+        assert batch.documents.len() == 1
+        let index = tallyho.in_memory(batch)?
+        defer tallyho.close(move index)
+        let sources = Sources { schema: 6, roots: [tallyho.Field { name: "codex", value: root.clone() }] }
+        let groups = source_markers(index, sources, false, false)?
+        let .Some(group) = groups.remove("codex") else { fail bsqlite.Error.Mismatch }
+        std.sys.Fs.write_atomic("$root/second-same.jsonl", bytes.view_of())?
+        let update = tallyho.Batch {}
+        let independent = append_changes(mut update, mut checks, index, move group, "codex", root, root, false)?
+        assert (try reconcile_changes(mut update, index, move checks, independent)) is .Err(.Constraint)
+    }
+}
+
+test "a moved Codex session and a Claude deletion share an ID across stores" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-mixed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let codex = std.r#test.TempDir.join(temp, "codex")?
+        let claude = std.r#test.TempDir.join(temp, "claude")?
+        std.sys.Fs.create_dir_mode(codex, 448)?
+        std.sys.Fs.create_dir_mode(claude, 448)?
+        let sources = Sources { schema: 6 }
+        set_store_path(mut sources, "codex", codex)
+        set_store_path(mut sources, "claude", claude)
+        let old = tallyho.Batch {}
+        for source in sources.roots {
+            let doc = Document { agent: source.name.clone(), id: "same", stamp: 1 }
+            old.documents.push(session_document("${source.value}/old/same.jsonl", "before", move doc))
+        }
+        let missing = Document { agent: "codex", id: "missing", stamp: 1 }
+        old.documents.push(session_document("$codex/missing.jsonl", "before", move missing))
+        let index = tallyho.in_memory(old)?
+        defer tallyho.close(move index)
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(r#"{"type":"event_msg","payload":{"type":"user_message","message":"Moved"}}"#)
+        std.sys.Fs.write_atomic("$codex/new-same.jsonl", bytes.view_of())?
+        for incomplete in [false, true] {
+            if incomplete {
+                bytes.push_str("\n{")
+                std.sys.Fs.write_atomic("$codex/torn.jsonl", bytes.view_of())?
+            }
+            let groups = source_markers(index, sources, false, false)?
+            let checks = Map.new<str, StoreChanges>()
+            let batch = tallyho.Batch {}
+            for source in sources.roots {
+                let .Some(group) = groups.remove(source.name) else { fail bsqlite.Error.Mismatch }
+                let _ = append_changes(mut batch, mut checks, index, move group, source.name,
+                                       source.value, source.value, false)?
+            }
+            let _ = reconcile_changes(mut batch, index, move checks, false)?
+            assert batch.documents.len() == 1
+            assert batch.documents[0].id == "codex:same"
+            assert batch.deletes.contains("claude:same")
+            assert !batch.deletes.contains("codex:same")
+            assert batch.deletes.contains("codex:missing") == !incomplete
+        }
+    }
+}
+
+priv fn refresh_once(root: str, sources: Sources, opts: Options) -> u64
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { bsqlite.Error } {
+    let sessions = read_sessions(root, .Some(sources.clone()), opts, .Scan) { _ => () }?
+    defer close_sessions(move sessions)
+    tallyho.stats(sessions.index).documents
+}
+
+test "an incomplete cache cannot advance until the missing session columns are repaired" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-columns")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "codex")?
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        let sources = Sources { schema: 6, roots: [tallyho.Field { name: "codex", value: dir.clone() }] }
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--json"]) else { assert false; return }
+        let row = r#"{"type":"event_msg","payload":{"type":"user_message","message":"First prompt"}}"#
+        std.sys.Fs.write_atomic("$dir/file-one.jsonl", row)?
+        assert refresh_once(root, sources, opts)? == 1
+        let doc = {
+            let previous = tallyho.open_index(root)?
+            defer tallyho.close(move previous)
+            tallyho.get(previous, "codex:one")?
+        }
+        let _ = doc.tags.remove(2)?
+        let _ = doc.numbers.remove(0)?
+        let _ = tallyho.commit_with_payload(root, tallyho.Batch { documents: [move doc] }, std.json.encode(sources))?
+        let before = std.sys.Fs.read("$root/CURRENT")?
+        std.sys.Fs.write_atomic("$dir/file-two.jsonl", row)?
+        for progressive in [false, true] {
+            opts.picker_refresh = progressive
+            assert (try refresh_once(root, sources, opts)) is .Err(.Corrupt)
+            assert std.sys.Fs.read("$root/CURRENT")? == before
+        }
+        opts.picker_refresh = false
+        opts.rebuild = true
+        assert refresh_once(root, sources, opts)? == 2
+        let updated = tallyho.open_index(root)?
+        defer tallyho.close(move updated)
+        assert !repairing_session_columns(updated, tallyho.Batch {})?
+    }
+}
+
+test "a conflicting earlier store wins over a later discovery error" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fr-store-order")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = std.r#test.TempDir.join(temp, "codex")?
+        let claude = std.r#test.TempDir.join(temp, "projects")?
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        for path in [dir.clone(), claude.clone(), "$claude/a", "$claude/b"] { std.sys.Fs.create_dir_mode(path, 448)? }
+        let sources = Sources { schema: 6 }
+        set_store_path(mut sources, "claude", claude)
+        set_store_path(mut sources, "codex", dir)
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--json"]) else { assert false; return }
+        let row = r#"{"type":"user","message":{"role":"user","content":"First prompt"}}"#
+        std.sys.Fs.write_atomic("$claude/a/same.jsonl", row)?
+        assert refresh_once(root, sources, opts)? == 1
+        let before = std.sys.Fs.read("$root/CURRENT")?
+        std.sys.Fs.write_atomic("${parent_of(dir)}/session_index.jsonl", "{")?
+        assert refresh_once(root, sources, opts)? == 1
+        assert std.sys.Fs.read("$root/CURRENT")? == before
+        std.sys.Fs.write_atomic("$claude/b/same.jsonl", row)?
+        assert (try refresh_once(root, sources, opts)) is .Err(.Constraint)
+        assert std.sys.Fs.read("$root/CURRENT")? == before
+    }
+}

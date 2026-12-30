@@ -1,0 +1,74 @@
+namespace fr
+
+test "Codex uses only the last unambiguous context for automatic bypass" {
+    let prompt = r#"{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}"#
+    let full = r#"{"type":"turn_context","payload":{"approval_policy":"never","sandbox_policy":{"type":"danger-full-access"}}}"#
+    let legacy = full.replace(r#""type":"danger"#, r#""mode":"danger"#)
+    let restricted = full.replace("danger-full-access", "read-only")
+    let mixed = r#"{"type":"turn_context","payload":{"approval_policy":"never","sandbox_policy":{"type":BAD,"mode":"danger-full-access"}}}"#
+    for context in [restricted.clone(), full.replace("never", "on-request"), mixed.replace("BAD", "null"),
+        mixed.replace("BAD", "42"), mixed.replace("BAD", r#""""#), mixed.replace("BAD", r#""workspace-write""#),
+        r#"{"type":"turn_context","payload":{"approval_policy":"never","permission_profile":{"type":"disabled"}}}"#,
+        r#"{"type":"turn_context","payload":null}"#, r#"{"type":"turn_context"}"#,
+        full.replace(r#""never""#, r#""ask","approval_policy":"never""#),
+        full.replace(r#""type":"danger"#, r#""type":null,"type":"danger"#)] {
+        let .Parsed(doc) = transcript("codex", "one.jsonl", 1, "$prompt\n$full\n$context") else { fail bsqlite.Error.Mismatch }
+        assert !doc.yolo
+    }
+    for context in [full, legacy] {
+        let .Parsed(doc) = transcript("codex", "one.jsonl", 1, "$prompt\n$restricted\n$context") else { fail bsqlite.Error.Mismatch }
+        assert doc.yolo
+    }
+}
+
+test "Codex cached flags require a current projection in packed and fixture stores" {
+    for fixture in [false, true] {
+        let agent = if fixture { "" } else { "codex" }
+        let sources = Sources { schema: 6, roots: [tallyho.Field { name: agent.clone(), value: "/test" }] }
+        let batch = tallyho.Batch {}
+        for id in ["old", "new"] {
+            let marker = if id == "old" { "1:2:-:" } else { "${CODEX_VERSION}1:2:-:" }
+            let doc = Document { agent: "codex", id: id.clone(), yolo: true, stamp: 1 }
+            batch.documents.push(session_document("/test/$id", marker, move doc))
+        }
+        let index = tallyho.in_memory(batch)?
+        defer tallyho.close(move index)
+        let old = session_entry(tallyho.header(index, "codex:old")?, agent_names())?
+        let current = session_entry(tallyho.header(index, "codex:new")?, agent_names())?
+        assert !old.yolo && current.yolo
+        assert summary(old, old.yolo).resume_command == ["codex", "resume", "old"]
+        assert summary(old, true).resume_command == ["codex", "--dangerously-bypass-approvals-and-sandbox", "resume", "old"]
+        let stores = marker_run(index, sources, fixture, false, 0, tallyho.stats(index).segments, 2)?
+        let .Some(store) = stores.remove(agent) else { fail bsqlite.Error.Mismatch }
+        if fixture {
+            assert store.paths.lookup("/test/old") is .Some("")
+            assert store.paths.lookup("/test/new") is .Some("1:2:-:")
+        } else {
+            let files = file_marks(move store.batches)
+            let .Some(a) = file_slot(files, "/test/old") else { fail bsqlite.Error.Mismatch }
+            let .Some(b) = file_slot(files, "/test/new") else { fail bsqlite.Error.Mismatch }
+            assert !same_mark(files, a, "1:2:-:")
+            assert same_mark(files, b, "1:2:-:")
+        }
+    }
+}
+
+test "only recognized complete non-conversations retire a session" {
+    let meta = r#"{"type":"session_meta","payload":{"id":"test"}}"#
+    let reply = r#"{"type":"assistant","message":{"content":"Only response"}}"#
+    for agent in ["claude", "codex"] {
+        let row = if agent == "claude" { reply } else { meta }
+        assert transcript(agent, "one.jsonl", 1, row, true) is .Hidden
+        for data in ["", "{}", "{\n$row", "$row\n{\n "] {
+            assert transcript(agent, "one.jsonl", 1, data, true) is .Retain
+        }
+    }
+}
+
+test "Claude keeps first cwd and counts neighboring text blocks as one prompt" {
+    let meta = r#"{"type":"user","isMeta":true,"cwd":"/repo","message":{"content":"internal"}}"#
+    let user = r#"{"type":"user","message":{"content":[{"type":"text","text":"<command-name>command</command-name>"},{"type":"text","text":"first"},{"type":"text","text":"second"}]}}"#
+    let .Parsed(doc) = transcript("claude", "one.jsonl", 1, "$meta\n$user") else { fail bsqlite.Error.Mismatch }
+    assert doc.directory == "/repo" && doc.title == "first" && doc.turns == 1
+    assert doc.body == "» first\n» second\n"
+}

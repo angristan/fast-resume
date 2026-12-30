@@ -1,0 +1,351 @@
+namespace fr
+
+// Entries live across journal records. Keep only the ID and public text:
+// even a hidden tool result can be replaced by a message with the same ID.
+// Check damaged entries after replay, since a later edit may repair them.
+priv enum VibeContent {
+    Hidden,
+    Invalid,
+    Message { user: bool, blocks: Vec<str> },
+}
+
+priv struct VibeEntry {
+    id: str
+    content: VibeContent
+}
+
+priv fn vibe_field(row: std.json.DocNode, key: str) -> str {
+    let .Some(child) = row.get(key) else { return "" }
+    child.as_str() ?? ""
+}
+
+priv fn vibe_tag(row: std.json.DocNode, key: str) -> str fails { bsqlite.Error } {
+    if !row.is_object() { fail .Mismatch }
+    let .Some(child) = row.get(key) else { return "" }
+    let .Some(text) = child.as_str() else { fail .Mismatch }
+    text
+}
+
+priv fn vibe_kind(row: std.json.DocNode) -> str fails { bsqlite.Error } {
+    if row.get("role") is .Some(role) && !role.is_str() { fail .Mismatch }
+    vibe_tag(row, "type")?
+}
+
+priv fn vibe_content(row: std.json.DocNode) -> VibeContent fails { bsqlite.Error } {
+    let kind = vibe_kind(row)?
+    if kind.is_empty() { fail .Mismatch }
+    if kind != "message" { return .Hidden }
+    let role = vibe_field(row, "role")
+    if role.is_empty() { fail .Mismatch }
+    let user = role == "user"
+    if !user && role != "assistant" { return .Hidden }
+    if user && row.get("origin") is .Some(origin) {
+        let source = vibe_field(origin, "kind")
+        if source != "" && source != "user" { return .Hidden }
+    }
+    let .Some(parts) = row.get("content") else { return .Hidden }
+    if parts.is_null() || parts.is_str() { return .Hidden }
+    if !parts.is_array() { fail .Mismatch }
+    let blocks: Vec<str> = []
+    let items = parts.elems()
+    loop {
+        let .Some(part) = items.next(parts) else { break }
+        if part.is_str() { continue }
+        let tag = vibe_kind(part)?
+        if tag != "" && tag != "text" { continue }
+        let .Some(value) = part.get("text") else { continue }
+        if value.is_null() { continue }
+        let .Some(text) = value.as_str() else { fail .Mismatch }
+        if tag == "text" && text.trim_view() != "" { blocks.push(move text) }
+    }
+    .Message { user, blocks: move blocks }
+}
+
+priv fn vibe_entry(row: std.json.DocNode) -> VibeEntry {
+    VibeEntry { id: vibe_field(row, "id"), content: vibe_content(row) ?? .Invalid }
+}
+
+priv fn vibe_session(mut doc: Document, envelope: std.json.DocNode) {
+    if envelope.get("session") is .Some(metadata) {
+        let session = metadata.to_value()
+        doc.title = field(session, "title").trim()
+        let created = event_time(session, "createdAt")
+        let updated = event_time(session, "updatedAt")
+        doc.stamp = if created is .Some(a) && updated is .Some(b) { std.num.max(a, b) }
+            else { updated ?? created ?? doc.stamp }
+    }
+}
+
+priv fn vibe_append(mut entries: Vec<VibeEntry>, items: std.json.DocNode) fails { bsqlite.Error } {
+    if !items.is_array() { fail .Mismatch }
+    let iter = items.elems()
+    loop {
+        let .Some(item) = iter.next(items) else { break }
+        entries.push(vibe_entry(item))
+    }
+}
+
+priv fn vibe_history(mut doc: Document, mut entries: Vec<VibeEntry>, snapshot: std.json.DocNode) fails { bsqlite.Error } {
+    // A replacement snapshot must supply its history. Only an explicit
+    // empty array can clear it; a missing field is not a deletion.
+    let .Some(history) = snapshot.get("history") else { fail .Mismatch }
+    let .Some(items) = history.get("entries") else { fail .Mismatch }
+    vibe_session(mut doc, snapshot)
+    entries.clear()
+    vibe_append(mut entries, items)?
+}
+
+priv fn vibe_delta(mut doc: Document, mut entries: Vec<VibeEntry>, part: std.json.DocNode) fails { bsqlite.Error } {
+    let op = vibe_tag(part, "op")?
+    if op == "set_envelope" {
+        if part.get("state") is .Some(state) { vibe_session(mut doc, state) }
+    } else if op == "set_history_entries" {
+        let .Some(items) = part.get("entries") else { fail .Mismatch }
+        entries.clear()
+        vibe_append(mut entries, items)?
+    } else if op == "append_entry" {
+        let .Some(entry) = part.get("entry") else { fail .Mismatch }
+        entries.push(vibe_entry(entry))
+    } else if op == "replace_entry" || op == "remove_entry" {
+        let id = vibe_field(part, "id")
+        if id == "" { fail .Mismatch }
+        // Vibe can repeat an ID during catch-up. Removal drops all
+        // matching entries; replacement updates only the first.
+        if op == "remove_entry" {
+            entries.retain { item => item.id != id }
+            return
+        }
+        for i in 0..entries.len() {
+            if entries[i].id != id { continue }
+            let .Some(entry) = part.get("entry") else { fail .Mismatch }
+            entries[i] = vibe_entry(entry)
+            break
+        }
+    }
+}
+
+priv fn vibe_event(mut doc: Document, mut entries: Vec<VibeEntry>, row: std.json.DocNode) fails { bsqlite.Error } {
+    let kind = vibe_kind(row)?
+    if kind != "projection_advanced" && kind != "projection_delta" { return }
+    let .Some(payload) = row.get("payload") else { fail .Mismatch }
+    if kind == "projection_advanced" {
+        let .Some(next) = payload.get("snapshot") else { fail .Mismatch }
+        vibe_history(mut doc, mut entries, next)?
+        return
+    }
+    let .Some(delta) = payload.get("delta") else { fail .Mismatch }
+    if !delta.is_array() { fail .Mismatch }
+    let parts = delta.elems()
+    loop {
+        let .Some(part) = parts.next(delta) else { break }
+        vibe_delta(mut doc, mut entries, part)?
+    }
+}
+
+// Read the generation and manifest once. Both the unchanged test and
+// replay use these exact paths, including every pooled history chunk.
+priv struct VibeFiles {
+    generation: str
+    base: str
+    manifest: str
+    runtime: str
+    projection: str
+    journal: str
+    chunks: Option<Vec<str>> = .None
+}
+
+priv fn vibe_path(row: std.json.DocNode, key: str) -> str fails { bsqlite.Error } {
+    let .Some(child) = row.get(key) else { fail .Mismatch }
+    vibe_field(child, "path")
+}
+
+// The parser retains storage even when parsing fails. Remember the
+// largest inputs before moving on to shorter records in the same file.
+priv fn vibe_parse(mut buffers: FileBuffers, text: str) fails { bsqlite.Error } {
+    if text.len() > FILE_BUFFER_LIMIT { buffers.large_json = true }
+    buffers.json.parse_into(text) catch { _ => fail .Mismatch }
+}
+
+priv fn vibe_files(dir: str, current: std.sys.Stat, mut buffers: FileBuffers)
+    -> VibeFiles needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Use the discovery stat for CURRENT and the same manifest stat for
+    // the bounded read and its marker. Both reads recheck identity and size.
+    let .Some(pointer) = stable_text("$dir/CURRENT", current)? else { fail .Io }
+    vibe_parse(mut buffers, pointer)?
+    let gen = vibe_field(buffers.json.root(), "generation")
+    let id = leaf(dir)
+    if !plain_name(gen) || vibe_field(buffers.json.root(), "session_id") != id { fail .Mismatch }
+    let base = "$dir/generations/$gen"
+    let path = "$base/manifest.json"
+    let before = std.sys.Fs.lstat(path) catch {
+        e => {
+            if e.kind is .NotFound { fail .Mismatch }
+            fail .Io
+        }
+    }
+    let .Some(text) = stable_text(path, before)? else { fail .Io }
+    vibe_parse(mut buffers, text)?
+    let manifest = buffers.json.root()
+    let journal = vibe_path(manifest, "recovery_journal_segment")?
+    let runtime = vibe_path(manifest, "runtime_state")?
+    let projection = vibe_path(manifest, "projection_state")?
+    if vibe_field(manifest, "session_id") != id || !journal.starts_with("journal/") ||
+       !plain_name(tail(journal, 8)) || !plain_name(runtime) || !plain_name(projection) { fail .Mismatch }
+    let files = VibeFiles {
+        generation: gen, base: base.clone(), manifest: "${before.modified.ns}:${before.len}", runtime: "$base/$runtime",
+        projection: "$base/$projection", journal: "$dir/$journal",
+    }
+    if manifest.get("projection_state") is .Some(state) && state.get("chunks") is .Some(chunks) && !chunks.is_null() {
+        if !chunks.is_array() { fail .Mismatch }
+        let paths: Vec<str> = []
+        let items = chunks.elems()
+        loop {
+            let .Some(value) = items.next(chunks) else { break }
+            let digest = value.as_str() ?? ""
+            if !plain_name(digest) { fail .Mismatch }
+            paths.push("$dir/chunks/$digest.json")
+        }
+        files.chunks = .Some(move paths)
+    }
+    move files
+}
+
+priv fn vibe_marker(files: VibeFiles) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let runtime = signature(files.runtime)?
+    if runtime == "-" { fail .Mismatch }
+    let token = "${files.generation}/${files.manifest}/$runtime/${signature(files.projection)?}/${signature(files.journal)?}"
+    if files.chunks is .Some(paths) {
+        for path in paths { token.push("/${signature(path)?}") }
+    }
+    token
+}
+
+priv fn vibe_projection(mut doc: Document, mut entries: Vec<VibeEntry>, projection: std.json.DocNode,
+                        pooled: bool) fails { bsqlite.Error } {
+    let .Some(snapshot) = projection.get("snapshot") else { fail .Mismatch }
+    if pooled {
+        if !snapshot.is_object() { fail .Mismatch }
+        vibe_session(mut doc, snapshot)
+    } else {
+        vibe_history(mut doc, mut entries, snapshot)?
+    }
+}
+
+// Large tool results are never displayed, but their IDs must survive for
+// replacement and removal. The typed decoder validates discarded fields
+// without building the DOM or unescaping their contents. Duplicate keys,
+// mixed operations and unfamiliar shapes go through normal replay.
+@derive(std.Json)
+priv struct ToolEntry {
+    @std.Json(rename: "type") kind: str
+    role: str = ""
+    id: str
+}
+
+@derive(std.Json)
+priv struct ToolAppend { op: str, entry: ToolEntry }
+
+@derive(std.Json)
+priv struct ToolPayload { delta: Vec<ToolAppend> }
+
+@derive(std.Json)
+priv struct ToolEvent {
+    @std.Json(rename: "type") kind: str
+    role: str = ""
+    payload: ToolPayload
+}
+
+priv fn tool_append(line: [u8]) -> Option<str> {
+    if line.len() < 1024 || line.find(0, line.len(), b"\"tool_effect\"") == line.len() { return .None }
+    let .Ok(event) = try std.json.decode_bytes<ToolEvent>(line) else { return .None }
+    if event.kind != "projection_delta" || event.payload.delta.len() != 1 { return .None }
+    let .Ok(op) = try event.payload.delta.pop() else { return .None }
+    if op.op != "append_entry" || op.entry.kind != "tool_effect" { return .None }
+    .Some(move op.entry.id)
+}
+
+// Keep the read allocation for the next file. Validate even ignored
+// bookkeeping and the unfinished tail, as the text reader does.
+priv fn vibe_journal(mut doc: Document, mut entries: Vec<VibeEntry>, mut parsed: std.json.Doc,
+                     journal: [u8], required: bool) fails { bsqlite.Error } {
+    std.bytes.validate_utf8(journal) catch { _ => fail .Io }
+    if required {
+        if journal.len() == 0 || journal[journal.len() - 1] != '\n' { fail .Mismatch }
+        let blank = for b in journal {
+            if !std.text.is_ascii_space(b) { break false }
+        } else { true }
+        if blank { fail .Mismatch }
+    }
+    let start = 0u64
+    while start < journal.len() {
+        let end = journal.find_byte(start, journal.len(), '\n')
+        if end == journal.len() { break }
+        let stop = if end > start && journal[end - 1] == '\r' { end - 1 } else { end }
+        let line = journal[start..stop]
+        start = end + 1
+        // Damaged event types can still carry a projection payload.
+        if line.find(0, line.len(), b"\"projection_") == line.len() &&
+           line.find(0, line.len(), b"\"delta\"") == line.len() &&
+           line.find(0, line.len(), b"\"snapshot\"") == line.len() {
+            // Damage can erase the discriminator but leave a final newline.
+            // Check syntax before allowing a replay to replace cached text.
+            if required {
+                let row = std.json.Cursor.new(line)
+                if row.at_end() { continue }
+                row.skip_value() catch { _ => fail .Mismatch }
+                if !row.at_end() { fail .Mismatch }
+            }
+            continue
+        }
+        if tool_append(line) is .Some(id) {
+            entries.push(VibeEntry { id: move id, content: .Hidden })
+            continue
+        }
+        parsed.parse_bytes_into(line) catch { _ => fail .Mismatch }
+        vibe_event(mut doc, mut entries, parsed.root())?
+    }
+}
+
+priv fn vibe_snapshot(mut doc: Document, dir: str, files: VibeFiles, required: bool, mut buffers: FileBuffers) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let runtime = source_json(files.runtime)?
+    if !runtime.is_object() { fail .Mismatch }
+    if field(runtime, "storage_lifetime") == "ephemeral" || nested(runtime, "identity", "kind") == "subagent" { return false }
+    doc.id = leaf(dir)
+    doc.directory = nested(runtime, "session_metadata", "cwd")
+    doc.yolo = nested(runtime, "session_metadata", "agent_name") == "auto-approve"
+    let entries: Vec<VibeEntry> = []
+    // Every selected record is fully validated, including ignored payloads.
+    let projection = source_text(files.projection)?
+    vibe_parse(mut buffers, projection)?
+    vibe_projection(mut doc, mut entries, buffers.json.root(), files.chunks.is_some())?
+    if files.chunks is .Some(paths) {
+        for path in paths {
+            let chunk = source_text(path)?
+            vibe_parse(mut buffers, chunk)?
+            vibe_append(mut entries, buffers.json.root())?
+        }
+    }
+    if exists(files.journal)? {
+        // Read into a local owner so the journal's view can coexist with
+        // a mutable borrow of the parser. Retire damaged input on error.
+        let input = std.mem.replace(mut buffers.input, std.bytes.Bytes.new())
+        input.clear()
+        std.sys.Fs.read_into(files.journal, mut input) catch { _ => fail .Io }
+        if input.len() > FILE_BUFFER_LIMIT { buffers.large_json = true }
+        vibe_journal(mut doc, mut entries, mut buffers.json, input.view_of(), required)?
+        buffers.input = move input
+    } else if required { fail .Mismatch }
+    for entry in move entries {
+        match move entry.content {
+            .Invalid => fail bsqlite.Error.Mismatch,
+            .Hidden => (),
+            .Message { user, blocks } => {
+                for text in blocks { add_text(mut doc, text, user) }
+            },
+        }
+    }
+    // A complete projection without public text retires a previously
+    // indexed session. Malformed projections take the retry path above.
+    !doc.body.is_empty()
+}

@@ -1,0 +1,124 @@
+namespace fr
+
+test "transcript roles use stored prefixes, continuation lines and both themes" {
+    let pane = Preview { body: "» Ask\nagain\n  Answer\nnext\n", messages: [0, 13] }
+    prepare_transcript(mut pane, 20, "codex")
+    assert pane.starts == [0, 7, 13, 13, 22]
+    for light in [false, true] {
+        let grid = terminal.new_grid(20, 5)
+        draw_transcript(mut grid, pane, 0, 0, 20, 5, ["", "ask"], light)
+        assert terminal.cell_text(grid, 0, 0) == "»"
+        assert terminal.cell_style(grid, 2, 0) == transcript_pen(.Hit, light)
+        assert terminal.cell_style(grid, 2, 1) == transcript_pen(.User, light)
+        assert terminal.cell_text(grid, 0, 2) == " "
+        assert terminal.cell_text(grid, 0, 3) == "c"
+        assert terminal.cell_style(grid, 0, 3).fg == badge_color("codex", light)
+        assert terminal.cell_text(grid, 6, 3) == "A"
+        assert terminal.cell_style(grid, 2, 4) == transcript_pen(.Assistant, light)
+    }
+}
+
+test "transcript scroll enters a wrapped string or comment with its original style" {
+    let pane = Preview { body: "  ```Py\nreturn \"abcdefghijk\" # abcdefghijkl\n```\nDone" }
+    prepare_transcript(mut pane, 12, "pi")
+    let grid = terminal.new_grid(12, 3)
+    draw_transcript(mut grid, pane, 0, 0, 12, 2, [], false)
+    assert terminal.cell_style(grid, 3, 0) == transcript_pen(.Fence, false)
+    assert terminal.cell_style(grid, 6, 0) == transcript_pen(.Language, false)
+    assert terminal.cell_style(grid, 4, 1) == transcript_pen(.Keyword, false)
+    pane.scroll = 2
+    draw_transcript(mut grid, pane, 0, 0, 12, 3, [], true)
+    assert terminal.cell_text(grid, 4, 0) == "a"
+    assert terminal.cell_style(grid, 4, 0) == transcript_pen(.Quoted, true)
+    assert terminal.cell_style(grid, 9, 1) == transcript_pen(.Comment, true)
+    assert terminal.cell_style(grid, 4, 2) == transcript_pen(.Comment, true)
+    pane.scroll = pane.starts.len() - 1
+    draw_transcript(mut grid, pane, 0, 0, 12, 1, [], true)
+    assert terminal.cell_style(grid, 2, 0) == transcript_pen(.Assistant, true)
+}
+
+test "transcript lexer honors escapes, literals and language-specific comments" {
+    let pane = Preview { body: "```rust\nlet a=42; \"\\\"#\" # // ok\n```" }
+    prepare_transcript(mut pane, 32, "pi")
+    pane.scroll = 1
+    let grid = terminal.new_grid(32, 1)
+    draw_transcript(mut grid, pane, 0, 0, 32, 1, [], false)
+    assert terminal.cell_style(grid, 10, 0) == transcript_pen(.Literal, false)
+    assert terminal.cell_style(grid, 17, 0) == transcript_pen(.Quoted, false)
+    assert terminal.cell_style(grid, 20, 0) == transcript_pen(.Punctuation, false)
+    assert terminal.cell_style(grid, 22, 0) == transcript_pen(.Comment, false)
+}
+
+test "transcript wraps clusters and highlights across soft breaks within bounds" {
+    let pane = Preview { body: "ae\u{301}猫xy\r\n\x1bZ\n" }
+    prepare_transcript(mut pane, 4, "pi")
+    assert pane.starts == [0, 7, 11]
+    let grid = terminal.new_grid(6, 5)
+    draw_transcript(mut grid, pane, 1, 1, 4, 3, ["e", "猫x"], false)
+    assert terminal.cell_text(grid, 2, 1) == "e\u{301}"
+    assert terminal.cell_style(grid, 2, 1) == transcript_pen(.Hit, false)
+    assert terminal.cell_width(grid, 3, 1) == 2
+    assert terminal.cell_style(grid, 3, 1) == transcript_pen(.Hit, false)
+    assert terminal.cell_style(grid, 1, 2) == transcript_pen(.Hit, false)
+    assert terminal.cell_text(grid, 1, 3) == "\\"
+    assert terminal.cell_text(grid, 3, 3) == "Z"
+    assert terminal.cell_text(grid, 5, 1) == " "
+    let clipped = terminal.new_grid(6, 2)
+    draw_transcript(mut clipped, pane, 1, 0, 3, 1, [], true)
+    assert terminal.cell_text(clipped, 3, 0) == " "
+    assert terminal.cell_text(clipped, 1, 1) == " "
+}
+
+test "transcript match after a shrinking case mapping keeps its original column" {
+    let pane = Preview { body: "K cat" }
+    prepare_transcript(mut pane, 10, "pi")
+    let grid = terminal.new_grid(10, 1)
+    draw_transcript(mut grid, pane, 0, 0, 10, 1, ["cat"], false)
+    assert terminal.cell_style(grid, 1, 0) == transcript_pen(.Plain, false)
+    assert terminal.cell_style(grid, 2, 0) == transcript_pen(.Hit, false)
+}
+
+test "transcript empty data and empty rectangles are safe" {
+    let pane = Preview {}
+    let grid = terminal.new_grid(1, 1)
+    prepare_transcript(mut pane, 1, "pi")
+    draw_transcript(mut grid, pane, 0, 0, 1, 1, [], false)
+    pane.body = "x"
+    prepare_transcript(mut pane, 1, "pi")
+    draw_transcript(mut grid, pane, 0, 0, 0, 1, [], false)
+    draw_transcript(mut grid, pane, 0, 0, 1, 0, [], false)
+    pane.scroll = std.u64.MAX
+    draw_transcript(mut grid, pane, 0, 0, 1, 1, [], false)
+    assert terminal.cell_text(grid, 0, 0) == " "
+}
+
+test "stored message boundaries distinguish user indentation and quoted prefixes from real replies" {
+    let doc = Document { agent: "claude", id: "sample", stamp: 1 }
+    add_text(mut doc, "Question\n  - first item\n  - second item\n» quote", true)
+    add_text(mut doc, "Answer\n  more\n» quoted question", false)
+    let reply = doc.messages[1]
+    let record = session_document("", "", move doc)
+    let size = record.text[1].value.len()
+    let index = tallyho.in_memory(tallyho.Batch { documents: [move record] })?
+    let data = Sessions { index, visible: Set.new(), restricted: false, location: "memory", disk: 0 }
+    defer close_sessions(move data)
+    let entry = Entry { path: "", marker: "", agent: "claude", id: "sample", directory: "/repo",
+        title: "Question", stamp: 1, turns: 2, content_bytes: size }
+    let pane = Preview {}
+    pane.body = session_preview(data, entry, mut pane.messages)
+    assert pane.messages == [0, reply]
+    prepare_transcript(mut pane, 60, "claude")
+    assert pane.starts.len() == 8 && pane.starts[5] == reply
+    for i in 1..4 {
+        assert pane.transcript.rows[i].skip == 0 && pane.transcript.rows[i].first.ink is .User
+    }
+    assert pane.transcript.rows[5].skip == 2
+    for i in 6..8 {
+        assert pane.transcript.rows[i].skip == 0 && pane.transcript.rows[i].first.ink is .Assistant
+    }
+    // A cached record written by an older client has no such offsets.
+    pane.messages.clear()
+    prepare_transcript(mut pane, 60, "claude")
+    assert pane.starts.len() == 7
+    for i in 1..7 { assert pane.transcript.rows[i].skip == 0 }
+}

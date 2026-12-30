@@ -1,0 +1,160 @@
+namespace fr
+
+test "parser revisions target changed projections and preserve database retries" {
+    let sources = Sources { schema: 6 }
+    let batch = tallyho.Batch {}
+    for agent in ["fx", "kimi", "vibe", "hermes", "copilot-cli", "opencode", "claude", "pi"] {
+        let dir = "/synthetic/$agent"
+        set_store_path(mut sources, agent, dir)
+        let doc = Document { agent: agent.clone(), id: "one", stamp: 1 }
+        batch.documents.push(session_document("$dir/one.jsonl", "1:2", move doc))
+    }
+    let nested = Document { agent: "copilot-cli", id: "two", stamp: 1 }
+    batch.documents.push(session_document("/synthetic/copilot-cli/two/events.jsonl", "1:2", move nested))
+    // A current row must not mask a stale row for the same database.
+    let peer = Document { agent: "hermes", id: "two", stamp: 1 }
+    batch.documents.push(session_document("/synthetic/hermes/one.jsonl", "hermes-v3:1:2", move peer))
+    let index = tallyho.in_memory(batch)?
+    defer tallyho.close(move index)
+    let groups = marker_run(index, sources, false, false, 0, tallyho.stats(index).segments, 0)?
+    for source in sources.roots {
+        let .Some(group) = groups.remove(source.name) else { fail bsqlite.Error.Mismatch }
+        let old = group.paths.lookup("${source.value}/one.jsonl")
+        if source.name == "opencode" {
+            assert old is .Some("1:2")
+        } else {
+            assert old is .Some("")
+        }
+        if source.name == "copilot-cli" {
+            assert group.paths.lookup("${source.value}/two/events.jsonl") is .Some("1:2")
+        }
+    }
+}
+
+test "older unified Vibe markers force migration without losing journal evidence" {
+    assert parser_prefix("vibe", "/test/session_one/messages.jsonl", "/test") == "vibe-v3:"
+    assert parser_prefix("vibe", "/test/unified/one/CURRENT", "/test") == VIBE_VERSION
+    let sources = Sources { schema: 6, roots: [tallyho.Field { name: "vibe", value: "/test" }] }
+    let batch = tallyho.Batch {}
+    let token = "g1/2:3/3:4/4:5/5:6"
+    let signature = "1:2/-/$token"
+    for id in ["old", "previous", "current"] {
+        let marker = if id == "old" { signature.clone() }
+            else if id == "previous" { "vibe-v3:$signature" } else { "$VIBE_VERSION$signature" }
+        let doc = Document { agent: "vibe", id: id.clone(), stamp: 1 }
+        batch.documents.push(session_document("/test/unified/$id/CURRENT", move marker, move doc))
+    }
+    let index = tallyho.in_memory(batch)?
+    defer tallyho.close(move index)
+    let groups = marker_run(index, sources, false, false, 0, tallyho.stats(index).segments, 3)?
+    let .Some(group) = groups.remove("vibe") else { fail bsqlite.Error.Mismatch }
+    for id in ["old", "previous", "current"] {
+        let .Some(old) = group.paths.get_view("/test/unified/$id/CURRENT") else { fail bsqlite.Error.Mismatch }
+        assert current_vibe(old, signature) == (id == "current")
+        assert requires_journal(old, "g1/2:3/3:4/4:5/-")
+        assert !requires_journal(old, "g2/2:3/3:4/4:5/-")
+    }
+}
+
+test "schema 6 remains searchable while unchanged fx sessions upgrade once and retry partial scans" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, MidnightShift } {
+        let temp = std.r#test.TempDir.with_prefix("fr-parser-upgrade")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.join(temp, "idx")?
+        let dir = std.r#test.TempDir.join(temp, "sessions")?
+        let sources = Sources { schema: 6, roots: [tallyho.Field { name: "fx", value: dir.clone() }] }
+        let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--json"]) else { assert false; return }
+        let batch = tallyho.Batch {}
+        let row = r#"{"timestamp_ms":3000,"event":{"user":{"text":"quartztrail"}}}"#
+        for id in ["one", "two", "gone"] {
+            std.sys.Fs.make_dir_all("$dir/$id")?
+            let path = "$dir/$id/events.jsonl"
+            let meta = "$dir/$id/session.json"
+            std.sys.Fs.write_atomic(path, row)?
+            std.sys.Fs.write_atomic(meta, r#"{"created_at_ms":1000}"#)?
+            let marker = "${signature(path)?}/${signature(meta)?}-"
+            let doc = Document { agent: "fx", id: id.clone(), title: "quartztrail", body: "quartztrail", stamp: 1000000000 }
+            batch.documents.push(session_document(move path, move marker, move doc))
+        }
+        let _ = tallyho.commit_with_payload(root, batch, std.json.encode(sources))?
+        let before = std.sys.Fs.read("$root/CURRENT")?
+        std.sys.Fs.rename(dir, "$dir-away")?
+        {
+            let cached = read_sessions(root, .Some(sources.clone()), opts, .Cached) { _ => () }?
+            defer close_sessions(move cached)
+            let page = rank(cached, opts, "quartztrail", 0, 0, 10)?
+            assert page.total == 3 && page.hits[0].stamp == 1000000000
+        }
+        assert (try refresh_once(root, sources, opts)) is .Err(.Io)
+        assert std.sys.Fs.read("$root/CURRENT")? == before
+        std.sys.Fs.rename("$dir-away", dir)?
+        std.sys.Fs.rename("$dir/gone", "$dir-removed")?
+        std.sys.Fs.rename("$dir/two/events.jsonl", "$dir/original")?
+        std.sys.Fs.write_atomic("$dir/two/events.jsonl", "{")?
+        assert refresh_once(root, sources, opts)? == 3
+        {
+            let index = tallyho.open_index(root)?
+            defer tallyho.close(move index)
+            let one = session_entry(tallyho.header(index, "fx:one")?, agent_names())?
+            let two = session_entry(tallyho.header(index, "fx:two")?, agent_names())?
+            assert one.stamp == 3000000000 && one.marker.starts_with("fx-v2:")
+            assert two.stamp == 1000000000 && !two.marker.starts_with("fx-v2:")
+        }
+        // Restore the exact old file, including its mtime and size.
+        std.sys.Fs.rename("$dir/original", "$dir/two/events.jsonl")?
+        assert refresh_once(root, sources, opts)? == 2
+        let upgraded = std.sys.Fs.read("$root/CURRENT")?
+        assert refresh_once(root, sources, opts)? == 2
+        assert std.sys.Fs.read("$root/CURRENT")? == upgraded
+        let index = tallyho.open_index(root)?
+        defer tallyho.close(move index)
+        assert session_entry(tallyho.header(index, "fx:two")?, agent_names())?.stamp == 3000000000
+        assert read_sources(index)?.schema == 6
+    }
+}
+
+test "Claude revalidates unversioned titles and defers deletions in both store layouts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic } {
+        for fixture in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("fr-title-upgrade")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root = std.r#test.TempDir.join(temp, "idx")?
+            let home = std.r#test.TempDir.join(temp, "home")?
+            let dir = "$home/.claude/projects"
+            std.sys.Fs.make_dir_all("$home/.codex/sessions")?
+            std.sys.Fs.make_dir_all("$dir/project")?
+            let sources = Sources { schema: 6 }
+            let .Ok(opts) = try cli.parse_versioned<Options>("fr-blood", "0.2.0", ["--json"]) else { assert false; return }
+            if fixture {
+                opts.fixtures = .Some(home.clone())
+                set_store_path(mut sources, "", home)
+            } else { set_store_path(mut sources, "claude", dir) }
+            let row = r#"{"type":"user","message":{"content":"Current title"}}"#
+            let bad = r#"{"type":"custom-title","customTitle":[]}"#
+            let batch = tallyho.Batch {}
+            for id in ["valid", "bad", "gone"] {
+                let path = "$dir/project/$id.jsonl"
+                if id == "bad" { std.sys.Fs.write_atomic(path, "$row\n$bad")? }
+                if id == "valid" { std.sys.Fs.write_atomic(path, row)? }
+                let marker = "${signature(path)?}::--"
+                let doc = Document { agent: "claude", id: id.clone(), title: "Previous", body: "Previous", stamp: 1 }
+                batch.documents.push(session_document(move path, move marker, move doc))
+            }
+            let _ = tallyho.commit_with_payload(root, batch, std.json.encode(sources))?
+            assert refresh_once(root, sources, opts)? == 3
+            let current = std.sys.Fs.read("$root/CURRENT")?
+            assert refresh_once(root, sources, opts)? == 3
+            assert std.sys.Fs.read("$root/CURRENT")? == current
+            {
+                let index = tallyho.open_index(root)?
+                defer tallyho.close(move index)
+                let valid = session_entry(tallyho.header(index, "claude:valid")?, agent_names())?
+                let retained = session_entry(tallyho.header(index, "claude:bad")?, agent_names())?
+                assert valid.title == "Current title" && valid.marker.starts_with("claude-v3:")
+                assert retained.title == "Previous" && !retained.marker.starts_with("claude-v3:")
+            }
+            std.sys.Fs.write_atomic("$dir/project/bad.jsonl", row)?
+            assert refresh_once(root, sources, opts)? == 2
+        }
+    }
+}

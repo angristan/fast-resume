@@ -1,0 +1,299 @@
+namespace fr
+
+@derive(Copy)
+priv enum Ink {
+    Plain, Omission, User, Assistant, Fence, Language, Comment, Quoted,
+    Literal, Keyword, Code, Punctuation, Space, Hit,
+}
+
+@derive(Copy)
+priv struct CodeToken { ink: Ink, stop: u64 }
+
+// A soft wrap can land inside a quoted string, comment or identifier.
+@derive(Copy)
+priv struct TranscriptRow {
+    first: CodeToken
+    code: bool
+    hash: bool
+    skip: u64
+    indent: u64
+    blank: bool = false
+}
+
+priv struct StyledTranscript {
+    badge: str = ""
+    rows: Vec<TranscriptRow> = []
+}
+
+priv fn preview_rgb(r: u8, g: u8, b: u8) -> terminal.Color { .Rgb { r, g, b } }
+
+priv fn badge_color(badge: str, light: bool) -> terminal.Color {
+    if badge == "agy" { return if light { preview_rgb(45, 100, 200) } else { preview_rgb(66, 133, 244) } }
+    if badge == "claude" { return if light { preview_rgb(180, 80, 20) } else { preview_rgb(232, 123, 53) } }
+    if badge == "codex" { return if light { preview_rgb(0, 115, 85) } else { preview_rgb(0, 166, 126) } }
+    if badge == "cursor" { return if light { preview_rgb(30, 30, 30) } else { preview_rgb(255, 255, 255) } }
+    if badge == "fx" { return if light { preview_rgb(0, 0, 0) } else { preview_rgb(255, 255, 255) } }
+    if badge == "grok" { return if light { preview_rgb(30, 30, 30) } else { preview_rgb(255, 255, 255) } }
+    if badge == "hermes" { return if light { preview_rgb(169, 126, 16) } else { preview_rgb(255, 191, 0) } }
+    if badge == "kimi" { return if light { preview_rgb(0, 105, 165) } else { preview_rgb(56, 189, 248) } }
+    if badge == "opencode" { return if light { preview_rgb(65, 65, 65) } else { preview_rgb(207, 206, 205) } }
+    if badge == "pi" { return if light { preview_rgb(100, 70, 195) } else { preview_rgb(151, 118, 255) } }
+    if badge == "vibe" { return if light { preview_rgb(190, 65, 25) } else { preview_rgb(255, 107, 53) } }
+    if badge == "crush" { return if light { preview_rgb(85, 60, 190) } else { preview_rgb(107, 81, 255) } }
+    if badge == "copilot" { return if light { preview_rgb(75, 80, 90) } else { preview_rgb(156, 163, 175) } }
+    if badge == "vscode" { return if light { preview_rgb(0, 90, 160) } else { preview_rgb(0, 122, 204) } }
+    if light { .Default } else { .Ansi { idx: 15 } }
+}
+
+priv fn transcript_pen(ink: Ink, light: bool) -> terminal.Style {
+    let muted: terminal.Color = if light { preview_rgb(100, 105, 115) } else { .Ansi { idx: 8 } }
+    let keyword = if light { preview_rgb(0, 85, 135) } else { preview_rgb(120, 210, 255) }
+    let text: terminal.Color = if light { .Default } else { preview_rgb(220, 225, 230) }
+    match ink {
+        .Plain => terminal.style_fg(if light { preview_rgb(60, 65, 75) } else { .Ansi { idx: 7 } }),
+        .Omission => terminal.style_full(muted, .Default, terminal.ATTR_ITALIC),
+        .User => terminal.style_full(if light { preview_rgb(0, 70, 105) } else { preview_rgb(180, 225, 245) }, .Default, terminal.ATTR_BOLD),
+        .Assistant => terminal.style_fg(text),
+        .Fence => terminal.style_full(muted, .Default, terminal.ATTR_ITALIC),
+        .Language => terminal.style_full(keyword, .Default, terminal.ATTR_ITALIC),
+        .Comment => terminal.style_full(if light { preview_rgb(30, 105, 50) } else { preview_rgb(100, 160, 120) }, .Default, terminal.ATTR_ITALIC),
+        .Quoted => terminal.style_fg(if light { preview_rgb(15, 105, 55) } else { preview_rgb(150, 220, 150) }),
+        .Literal => terminal.style_fg(if light { preview_rgb(125, 55, 165) } else { preview_rgb(210, 160, 255) }),
+        .Keyword => terminal.style_full(keyword, .Default, terminal.ATTR_BOLD),
+        .Code => terminal.style_fg(text),
+        .Punctuation => terminal.style_fg(if light { preview_rgb(95, 100, 110) } else { muted }),
+        .Space => terminal.default_style(),
+        .Hit => terminal.style_full(.Ansi { idx: 0 }, if light { preview_rgb(245, 205, 70) } else { preview_rgb(250, 220, 110) }, terminal.ATTR_BOLD),
+    }
+}
+
+priv fn hash_language(lang: str) -> bool {
+    lang == "bash" || lang == "fish" || lang == "py" || lang == "python" || lang == "rb" ||
+        lang == "ruby" || lang == "sh" || lang == "shell" || lang == "toml" ||
+        lang == "yaml" || lang == "yml" || lang == "zsh"
+}
+
+priv fn code_word(word: str) -> Ink {
+    if word.len() > 9 { return .Code }
+    if word == "true" || word == "false" || word == "null" || word == "None" || word == "Some" ||
+        word == "Ok" || word == "Err" || word == "True" || word == "False" { return .Literal }
+    if word == "as" || word == "async" || word == "await" || word == "break" || word == "case" ||
+        word == "catch" || word == "class" || word == "const" || word == "continue" || word == "def" ||
+        word == "do" || word == "else" || word == "enum" || word == "except" || word == "export" ||
+        word == "finally" || word == "fn" || word == "for" || word == "from" || word == "function" ||
+        word == "if" || word == "impl" || word == "import" || word == "in" || word == "interface" ||
+        word == "let" || word == "loop" || word == "match" || word == "mod" || word == "move" ||
+        word == "mut" || word == "pub" || word == "return" || word == "self" || word == "static" ||
+        word == "struct" || word == "then" || word == "trait" || word == "try" || word == "type" ||
+        word == "use" || word == "var" || word == "where" || word == "while" || word == "with" ||
+        word == "yield" { return .Keyword }
+    .Code
+}
+
+priv fn code_token(body: str, at: u64, limit: u64, hash: bool) -> CodeToken {
+    let b = body.byte(at)
+    let stop = at + 1
+    if (b == 47 && stop < limit && body.byte(stop) == 47) || (hash && b == 35) {
+        return CodeToken { ink: .Comment, stop: limit }
+    }
+    if b == 34 || b == 39 || b == 96 {
+        while stop < limit {
+            let c = body.byte(stop)
+            stop += 1
+            if c == b { break }
+            if c == 92 && stop < limit { stop += 1 }
+        }
+        return CodeToken { ink: .Quoted, stop }
+    }
+    if std.text.is_ascii_alnum(b) || b == 95 {
+        let digit = std.text.is_ascii_digit(b)
+        while stop < limit {
+            let c = body.byte(stop)
+            if !(std.text.is_ascii_alnum(c) || c == 95 || (digit && c == 46)) { break }
+            stop += 1
+        }
+        let ink: Ink = if digit { .Literal } else { code_word(body[at..stop]) }
+        return CodeToken { ink, stop }
+    }
+    CodeToken { ink: if b == 32 || b == 9 { .Space } else { .Punctuation }, stop: at + std.text.scalar_len(b) }
+}
+
+// Older records have no message offsets. Only the first prefix is
+// unambiguous there; leave later indented lines and quotes unlabelled.
+priv fn prepare_transcript(mut pane: Preview, width: u64, agent: str) {
+    let badge = terminal.sanitize_visible(agent_badge(agent))
+    let rows: Vec<TranscriptRow> = []
+    let starts: Vec<u64> = []
+    let body = pane.body[0..pane.body.len()]
+    let role: Ink = .Plain
+    let fenced = false
+    let hash = false
+    let line: u64 = 0
+    let message: u64 = 0
+    while line < body.len() && width > 0 {
+        let next = (try body.find_from("\n", line)).ok() ?? body.len()
+        let end = next
+        if end > line && body.byte(end - 1) == 13 && next < body.len() { end -= 1 }
+        let skip: u64 = 0
+        let boundary = message < pane.messages.len() && pane.messages[message] == line
+        if boundary || line == 0 {
+            if boundary { message += 1 }
+            fenced = false
+            if body[line..end].starts_with("» ") {
+                skip = 3
+                role = .User
+            } else if body[line..end].starts_with("  ") {
+                skip = 2
+                role = .Assistant
+            }
+        } else if pane.messages.is_empty() && !fenced &&
+            (body[line..end].starts_with("  ") || body[line..end].starts_with("» ")) {
+            role = .Plain
+        }
+        if skip != 0 && line > 0 && (line < 2 || body.byte(line - 2) != 10) {
+            starts.push(line)
+            rows.push(TranscriptRow { first: CodeToken { ink: .Plain, stop: line },
+                code: false, hash: false, skip: 0, indent: 0, blank: true })
+        }
+        let at = line + skip
+        let tick = at
+        while tick < end && (body.byte(tick) == 32 || body.byte(tick) == 9) { tick += 1 }
+        let fence = body[tick..end].starts_with("```")
+        let code = fenced && !fence
+        let token = CodeToken { ink: role, stop: end }
+        if fence {
+            fenced = !fenced
+            let info = std.text.split_whitespace(body[tick + 3..end])
+            hash = fenced && !info.is_empty() && hash_language(std.text.lower(info[0]))
+            token = CodeToken { ink: .Fence, stop: tick + 3 }
+        } else if role is .Plain && body[at..end].starts_with("...") {
+            token.ink = .Omission
+        }
+        let indent: u64 = if code { 4 } else if fence || !(role is .Plain) { 2 } else { 0 }
+        if indent + 2 > width { indent = 0 }
+        let used = indent
+        if skip == 2 && badge.str_width() + 3 <= width { used = badge.str_width() + 1 }
+        let start = line
+        let fresh = true
+        while fresh || at < end {
+            if at < end {
+                if code && (at == line || at >= token.stop) { token = code_token(body, at, end, hash) }
+                if fence && at >= token.stop { token = CodeToken { ink: .Language, stop: end } }
+                let cluster = body.cluster_at(at)
+                let size = if terminal.is_term_hazard(std.text.decode_char(body, at).c) {
+                    terminal.sanitize_visible(body[at..cluster.end]).len()
+                } else { cluster.width }
+                if !fresh && used + size > width {
+                    start = at
+                    skip = 0
+                    used = indent
+                    fresh = true
+                }
+                used += size
+                at = cluster.end
+            }
+            if fresh {
+                starts.push(start)
+                rows.push(TranscriptRow { first: token, code, hash, skip, indent })
+                fresh = false
+            }
+        }
+        line = next + 1
+    }
+    pane.starts = move starts
+    pane.transcript = StyledTranscript { badge, rows }
+    pane.width = width
+}
+
+// Include a margin for matches straddling a soft wrap. Expand any partial
+// match to a whole grapheme at paint time.
+priv fn transcript_hits(body: str, start: u64, end: u64, words: Vec<str>) -> Vec<bool> {
+    let extra: u64 = 0
+    for word in words { extra = std.num.max(extra, word.len()) }
+    if extra == 0 { return [] }
+    let lo = body.floor_char_boundary(start - std.num.min(start, extra))
+    let hi = body.floor_char_boundary(end + std.num.min(body.len() - end, extra))
+    let folded = std.text.lower(body[lo..hi])
+    // Some case mappings change the number of UTF-8 bytes.
+    let origin: Vec<u64> = []
+    if folded.len() != hi - lo {
+        origin.reserve(folded.len() + 1)
+        let at = lo
+        while at < hi {
+            let next = at + std.text.scalar_len(body.byte(at))
+            let lower = std.text.lower(body[at..next])
+            for _ in 0..lower.len() { origin.push(at) }
+            at = next
+        }
+        if origin.len() != folded.len() { return [] }
+        origin.push(hi)
+    }
+    let hits = Vec.filled<bool>(end - start, false)
+    for word in words {
+        if word.is_empty() { continue }
+        let p: u64 = 0
+        while p < folded.len() {
+            let .Ok(i) = try folded.find_from(word, p) else { break }
+            p = i + word.len()
+            let left = std.num.max(start, if origin.is_empty() { lo + i } else { origin[i] })
+            let right = std.num.min(end, if origin.is_empty() { lo + p } else { origin[p] })
+            if left < right {
+                for j in left..right { hits[j - start] = true }
+            }
+        }
+    }
+    move hits
+}
+
+priv fn draw_transcript(mut grid: terminal.Grid, pane: Preview, x: u64, y: u64, width: u64, height: u64, words: Vec<str>, light: bool) {
+    if x >= grid.cols || y >= grid.rows || width == 0 || pane.scroll >= pane.starts.len() { return }
+    let right = x + std.num.min(width, grid.cols - x)
+    let count = std.num.min(height, std.num.min(grid.rows - y, pane.starts.len() - pane.scroll))
+    let body = pane.body[0..pane.body.len()]
+    for dy in 0..count {
+        let i = pane.scroll + dy
+        let .Some(row) = pane.transcript.rows.get_view(i) else { break }
+        if row.blank { continue }
+        let start = pane.starts[i] + row.skip
+        let end = pane.starts.get_cloned(i + 1) ?? body.len()
+        if end > start && body.byte(end - 1) == 10 {
+            end -= 1
+            if end > start && body.byte(end - 1) == 13 { end -= 1 }
+        }
+        let col = x + row.indent
+        if row.skip == 3 && row.indent > 0 && !(row.first.ink is .Fence) {
+            let accent = if light { preview_rgb(0, 92, 135) } else { preview_rgb(120, 210, 255) }
+            let _ = terminal.put_str_clipped(mut grid, x, y + dy, right - x, "» ", terminal.style_full(accent, .Default, terminal.ATTR_BOLD))
+        } else if row.skip == 2 && pane.transcript.badge.str_width() + 3 <= pane.width {
+            let pen = terminal.style_full(badge_color(pane.transcript.badge, light), .Default, terminal.ATTR_BOLD)
+            col = terminal.put_str_clipped(mut grid, x, y + dy, right - x, pane.transcript.badge, pen) + 1
+        }
+        if start >= end || col >= right { continue }
+        let hits = transcript_hits(body, start, end, words)
+        let token = row.first
+        let at = start
+        while at < end && col < right {
+            if at >= token.stop {
+                // Look ahead at most one keyword beyond the right edge.
+                if row.code { token = code_token(body, at, std.num.min(end + 10, body.len()), row.hash) }
+                else { token = CodeToken { ink: .Language, stop: end } }
+            }
+            let cluster = body.cluster_at(at)
+            let ink = token.ink
+            if !hits.is_empty() {
+                for j in at..cluster.end {
+                    if hits[j - start] { ink = .Hit; break }
+                }
+            }
+            let pen = transcript_pen(ink, light)
+            let glyph = body[at..cluster.end]
+            if terminal.has_term_hazard(glyph) {
+                col = terminal.put_str_clipped(mut grid, col, y + dy, right - col, terminal.sanitize_visible(glyph), pen)
+            } else {
+                if cluster.width > right - col { break }
+                col = terminal.put_str_clipped(mut grid, col, y + dy, right - col, glyph, pen)
+            }
+            at = cluster.end
+        }
+    }
+}

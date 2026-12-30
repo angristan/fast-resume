@@ -1,0 +1,229 @@
+namespace fr
+
+priv layer CivilTestClock: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn sleep(_duration: std.time.Duration) {}
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        if t.ns == std.i64.MIN { return -200000 }
+        if t.ns == std.i64.MAX { return 200000 }
+        if t.ns == -1 { fail std.sys.io(.Invalid, "") }
+        // Local midnight at UTC -01:00, with a one-nanosecond rollback.
+        if t.ns == -3599999999999 { return 0 }
+        if t.ns < 0 { return 3600 }
+        -18000
+    }
+}
+
+test "civil day agrees with the calendar across a brief rollback and clock failure" {
+    provide { CivilTestClock } {
+        for ns in [std.i64.MIN, std.i64.MIN + 1, -90000000000001, -90000000000000,
+                   -3600000000001, -3600000000000, -3599999999999, -3599999999998,
+                   -1, 0, 17999999999999, 18000000000000, std.i64.MAX - 1, std.i64.MAX] {
+            let stamp = std.time.Timestamp { ns }
+            let local = (try std.time.local(stamp)).ok() ?? std.time.utc(stamp)
+            assert day(ns) == std.time.days_from_civil(local.date)
+        }
+    }
+}
+
+test "today includes both sides of a one-nanosecond midnight rollback" {
+    provide { CivilTestClock } {
+        let batch = tallyho.Batch {}
+        for i in 0..3 {
+            let stamp = -3600000000000i64 + i.to_i64()
+            batch.documents.push(tallyho.Document { id: "s$i", numbers: [tallyho.Number { name: "stamp", value: stamp }] })
+        }
+        let index = tallyho.in_memory(batch)?
+        defer tallyho.close(move index)
+        let stop = std.sync.WaitFlag.new()
+        for raw in ["today", "!today"] {
+            let q = tallyho.Query { tie_break: "stamp" }
+            apply_date(index, mut q, raw, -3600000000000, stop)?
+            let ids: Vec<str> = if raw == "today" { ["s0", "s2"] } else { ["s1"] }
+            let expected = tallyho.Query { tie_break: "stamp", allowed_ids: .Some(move ids) }
+            assert std.json.encode(tallyho.search(index, q)?) == std.json.encode(tallyho.search(index, expected)?)
+        }
+    }
+}
+
+test "fixed UTC civil ranges include both timestamp limits and stop at midnight" {
+    provide { CivilTestClock } {
+        let batch = tallyho.Batch {}
+        let stamps = [std.i64.MIN, std.i64.MIN + 1, -86400000000001, -86400000000000, -1,
+                      0, 86399999999999, 86400000000000, std.i64.MAX - 1, std.i64.MAX]
+        for i in 0..stamps.len() {
+            batch.documents.push(tallyho.Document { id: "s$i", numbers: [tallyho.Number { name: "stamp", value: stamps[i] }] })
+        }
+        let index = tallyho.in_memory(batch)?
+        defer tallyho.close(move index)
+        let stop = std.sync.WaitFlag.new()
+        for now in stamps {
+            for raw in ["today", "!today", "yesterday", "!yesterday"] {
+                let target = std.time.days_from_civil(std.time.utc(std.time.Timestamp { ns: now }).date) -
+                    (if raw.ends_with("yesterday") { 1i64 } else { 0i64 })
+                let ids: Vec<str> = []
+                for i in 0..stamps.len() {
+                    let date = std.time.utc(std.time.Timestamp { ns: stamps[i] }).date
+                    if (std.time.days_from_civil(date) == target) != raw.starts_with("!") { ids.push("s$i") }
+                }
+                let expected = tallyho.Query { tie_break: "stamp", allowed_ids: .Some(move ids) }
+                let q = tallyho.Query { tie_break: "stamp" }
+                apply_date(index, mut q, raw, now, stop, true)?
+                assert std.json.encode(tallyho.search(index, q)?) == std.json.encode(tallyho.search(index, expected)?)
+            }
+        }
+        stop.notify_all()
+        let q = tallyho.Query {}
+        assert (try apply_date(index, mut q, "today", 0, stop, true)) is .Err(.Limit)
+    }
+}
+
+test "dense unordered civil keys preserve distinct rollback runs and duplicate instants" {
+    provide { CivilTestClock } {
+        let batch = tallyho.Batch {}
+        let today: Vec<str> = []
+        let outside: Vec<str> = []
+        for i in 0..8192 {
+            // Two copies of each key, shuffled across three midnight boundaries.
+            let k = (i * 193 % 4096).to_i64()
+            let origin = if k < 1365 { -3600000000000i64 } else if k < 2730 { 0i64 } else { 18000000000000i64 }
+            let stamp = origin + k % 1365 - 682
+            batch.documents.push(tallyho.Document { id: "s$i", numbers: [tallyho.Number { name: "stamp", value: stamp }] })
+            if day(stamp) == 0 { today.push("s$i") } else { outside.push("s$i") }
+        }
+        let index = tallyho.in_memory(batch)?
+        defer tallyho.close(move index)
+        for raw in ["today", "!today"] {
+            let ids = if raw == "today" { today.clone() } else { outside.clone() }
+            let expected = tallyho.Query { tie_break: "stamp", allowed_ids: .Some(move ids), limit: 8192 }
+            let q = tallyho.Query { tie_break: "stamp", limit: 8192 }
+            apply_date(index, mut q, raw, 18000000000000, std.sync.WaitFlag.new())?
+            assert std.json.encode(tallyho.search(index, q)?) == std.json.encode(tallyho.search(index, expected)?)
+        }
+    }
+}
+
+test "calendar ordering handles disjoint, touching and interleaved batches" {
+    let inputs: Vec<Vec<i64>> = [
+        [], [1], [1, 2, 3], [3, 2, 1], [3, 3, 3],
+        [7, 8, 9, 3, 4, 5, -2, 0, 1],
+        [7, 8, 9, 3, 7, -2, 0, 3],
+        [7, 8, 9, 3, 6, 1, 2, 4],
+        [std.i64.MAX, std.i64.MIN, std.i64.MAX, -1, 0, std.i64.MIN],
+    ]
+    for input in inputs {
+        let expected = input.clone()
+        expected.sort()
+        let actual = input.clone()
+        order_calendar_keys(mut actual)
+        assert actual == expected
+    }
+}
+
+test "the UTC shortcut declines even a non-UTF-8 TZDIR override" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TZ", "UTC")
+        assert explicit_utc() == std.os.linux()
+        std.sys.Env.Test.set_bytes("TZDIR", [0xffu8])?
+        assert !explicit_utc()
+        std.sys.Env.Test.set("TZDIR", "/custom")
+        assert !explicit_utc()
+    }
+}
+
+test "calendar file selection distinguishes absent, empty, malformed and explicit TZ" {
+    provide { std.sys.Env.Test } {
+        assert calendar_path() == .Some("/etc/localtime")
+        for raw in ["", ":", "Europe/Paris", "CET-1CEST,M3.5.0,M10.5.0/3", ":/etc/localtime",
+                    "/elsewhere/Europe/Paris", "/etc/zoneinfo/../shadow", "/etc/zoneinfo//Europe",
+                    "/usr/share/zoneinfo/Europe/.", "/usr/share/zoneinfo/posixrules.txt",
+                    "::/etc/zoneinfo/UTC", "/etc/zoneinfo-other/UTC"] {
+            std.sys.Env.Test.set("TZ", raw)
+            assert calendar_path().is_none()
+        }
+        std.sys.Env.Test.set_bytes("TZ", [0xffu8])?
+        assert calendar_path().is_none()
+        for path in ["/etc/zoneinfo/Europe/Paris", "/usr/share/zoneinfo/Etc/GMT+2"] {
+            std.sys.Env.Test.set("TZ", path)
+            assert calendar_path() == .Some(path.clone())
+            std.sys.Env.Test.set("TZ", ":$path")
+            assert calendar_path() == .Some(path.clone())
+        }
+    }
+}
+
+// Two transitions a second apart. The first and last candidates are UTC;
+// the short intervening rollback must still reject the fixed-offset plan.
+priv fn brief_rollback() -> time.TimeZone fails { time.TzError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("TZif")
+    for _ in 0..28 { bytes.push_byte(0) }
+    bytes.push_u32_be(2)
+    bytes.push_u32_be(2)
+    bytes.push_u32_be(8)
+    bytes.push_u32_be(1)
+    bytes.push_u32_be(2)
+    bytes.push_bytes([1, 0])
+    bytes.push_u32_be(0)
+    bytes.push_bytes([0, 0])
+    bytes.push_u32_be((-3600i64).to_u32())
+    bytes.push_bytes([0, 4])
+    bytes.push_str("UTC\x00OLD\x00")
+    time.TimeZone.parse(bytes.view_of())?
+}
+
+test "dense calendar verifies every distinct key and rejects bad clock data" {
+    let stamps: Vec<i64> = []
+    for i in 0..8192 { stamps.push(i.to_i64() * 1000000) }
+    let stop = std.sync.WaitFlag.new()
+    provide { std.sys.Clock.Fixed } {
+        assert calendar_offset(time.TimeZone.utc(), stamps, 0, 0, stop)? == .Some(0)
+        assert calendar_offset(brief_rollback()?, stamps, 0, 0, stop)?.is_none()
+        assert calendar_offset(time.TimeZone.fixed(3600, "CET"), stamps, 0, 0, stop)?.is_none()
+    }
+    provide { CivilTestClock } {
+        assert calendar_offset(time.TimeZone.utc(), stamps, -1, 0, stop)?.is_none()
+    }
+    provide { std.sys.Clock.Fixed } {
+        stop.notify_all()
+        assert (try calendar_offset(time.TimeZone.utc(), stamps, 0, 0, stop)) is .Err(.Limit)
+    }
+}
+
+test "fixed offset days clip both ends and preserve negative fractional timestamps" {
+    for offset in [-89999i64, -3600, 0, 3600, 93599] {
+        let local_midnight = -offset * 1000000000
+        let stamps = [std.i64.MIN, std.i64.MIN + 1, local_midnight - 1, local_midnight,
+                      local_midnight + 1, -1, 0, std.i64.MAX - 1, std.i64.MAX]
+        for now in stamps {
+            let today = std.time.days_from_civil(std.time.at_offset(std.time.Timestamp { ns: now }, offset).date)
+            for target in [today - 1, today, today + 1] {
+                for neg in [false, true] {
+                    let q = tallyho.Query {}
+                    fixed_day(mut q, target, offset, neg)
+                    for ns in stamps {
+                        let expected = std.time.days_from_civil(std.time.at_offset(std.time.Timestamp { ns }, offset).date)
+                        let pass = true
+                        for r in q.ranges { pass = (ns >= r.low && ns <= r.high) != (r.exclude ?? false) }
+                        assert pass == ((target == expected) != neg)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "calendar file resolution confines aliases and rejects unreadable rules" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/etc/zoneinfo/Example")?
+        let file = "/etc/zoneinfo/Example/Test"
+        std.sys.Fs.write_atomic(file, "bad zone")?
+        std.sys.Fs.symlink(file, "/etc/localtime")?
+        assert calendar_file("/etc/localtime") == .Some(file.clone())
+        assert listing_calendar("date:today", 0).is_none()
+        std.sys.Fs.write_atomic("/etc/outside", "not a zone")?
+        std.sys.Fs.symlink("/etc/outside", "/etc/zoneinfo/escape")?
+        assert calendar_file("/etc/zoneinfo/escape").is_none()
+    }
+}

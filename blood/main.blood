@@ -1,0 +1,214 @@
+namespace fr
+
+priv const VERSION: str = "0.2.0"
+
+@derive(cli.Command)
+struct Options {
+    @cli.Command(hidden: true, help: "Root of a synthetic fixture tree") fixtures: Option<str>
+    @cli.Command(help: "Browse built-in examples without reading or writing session files") demo: bool
+    @cli.Command(help: "Print a stable JSON session list (schema version 1) instead of opening the TUI") json: bool
+    @cli.Command(help: "List sessions to stdout instead of opening the TUI") list: bool
+    @cli.Command(help: "Alias for --list") no_tui: bool
+    @cli.Command(help: "Return every match after the offset") all: bool
+    @cli.Command(help: "Show session counts, sizes and activity") stats: bool
+    @cli.Command(help: "Reparse the selected stores into the Tallyho index") rebuild: bool
+    @cli.Command(help: "Print instructions for coding agents") agent_context: bool
+    @cli.Command(help: "Request automatic approval when resuming supported agents") yolo: bool
+    @cli.Command(help: "Print the selection as JSON argv without launching") print_command: bool
+    @cli.Command(help: "Picker colors: auto (default), dark or light; env: FAST_RESUME_THEME") theme: Option<str>
+    @cli.Command(help: "Enable artwork on supported terminals (default)") images: bool
+    @cli.Command(help: "Hide agent artwork") no_images: bool
+    @cli.Command(help: "Agent artwork: auto, kitty, iterm2 or sixel") image_protocol: Option<str>
+    @cli.Command(hidden: true, help: "Compatibility option; version checks are disabled") no_version_check: bool
+    @cli.Command(help: "Read only the existing Tallyho index") no_refresh: bool
+    @cli.Command(hidden: true, help: "Refresh for a running picker") picker_refresh: bool
+    @cli.Command(hidden: true, help: "Report picker refresh counts") picker_report: bool
+    @cli.Command(short: "a", help: "Select one agent (initial filter in the picker)") agent: Option<str>
+    @cli.Command(short: "d", help: "Filter directories by substring") directory: Option<str>
+    @cli.Command(help: "Maximum sessions for --list or --json (default 50; conflicts with --all)") limit: Option<u64>
+    @cli.Command(help: "Number of matches to skip") offset: Option<u64>
+    @cli.Command(positional: true, help: "Search text with agent:, dir: and date: filters") query: Option<str>
+}
+
+@derive(std.Json)
+struct Summary {
+    id: str
+    agent: str
+    title: str
+    directory: str
+    timestamp: str
+    message_count: i64
+    resume_command: Vec<str>
+}
+
+@derive(std.Json)
+struct Page {
+    state: str
+    total: u64
+    offset: u64
+    limit: u64
+    returned: u64
+    next_offset: Option<u64>
+}
+
+@derive(std.Json)
+struct Output {
+    schema_version: u64
+    sessions: Vec<Summary>
+    meta: Page
+}
+
+fn col(rows: bsqlite.RowSet, i: u64, j: u64) -> str fails { bsqlite.Error } {
+    let .Some(v) = rows.cell(i, j) else { fail bsqlite.Error.Mismatch }
+    let .Some(text) = v.as_str() else { fail bsqlite.Error.Mismatch }
+    text
+}
+
+fn number(rows: bsqlite.RowSet, i: u64, j: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(v) = rows.cell(i, j) else { fail bsqlite.Error.Mismatch }
+    let .Some(n) = v.as_i64() else { fail bsqlite.Error.Mismatch }
+    n
+}
+
+// Rust converts stored timestamps to whole seconds when returning a session.
+// Keep the full timestamp for ordering, date filters and refresh markers.
+fn summary_timestamp(ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns / 1000000000 * 1000000000 })
+}
+
+fn page(move sessions: Vec<Summary>, total: u64, offset: u64, limit: u64) -> Output {
+    let count = sessions.len()
+    let more = offset + count < total
+    let state = if more { "more" } else if total > 0 && offset >= total { "past_end" } else { "complete" }
+    Output {
+        schema_version: 1, sessions,
+        meta: Page {
+            state, total, offset, limit, returned: count,
+            next_offset: if more { .Some(offset + count) } else { .None },
+        },
+    }
+}
+
+priv fn emit(json: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$json\n")? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fr-blood: failed to write output")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn usage_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("fr-blood: $message\n\nUsage: fr-blood [OPTIONS] [QUERY]\nFor more information, try '--help'.")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live,
+        terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.SystemProcess, ResumePosix, std.sys.ProcSys } {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+            if emit("Search and resume coding agent sessions\n") != 0 { return 1 }
+        }
+        let opts = try { cli.parse_versioned<Options>("fr-blood", VERSION, args)? }
+            catch { usage => return cli.report(move usage) }
+        if opts.agent is .Some(agent) && !agent_names().contains(agent) {
+            return usage_error("unknown agent: ${terminal.sanitize_visible(agent)}")
+        }
+        let theme = opts.theme.clone() ?? std.sys.Env.var("FAST_RESUME_THEME") ?? "auto"
+        if theme != "auto" && theme != "dark" && theme != "light" {
+            return usage_error("expected --theme auto, dark or light")
+        }
+        opts.theme = .Some(theme)
+        if opts.images && opts.no_images {
+            return usage_error("--images cannot be used with --no-images")
+        }
+        if opts.image_protocol is .Some(mode) && mode != "auto" && mode != "kitty" && mode != "sixel" && mode != "iterm2" {
+            return usage_error("expected --image-protocol auto, kitty, sixel or iterm2")
+        }
+        if opts.limit is .Some(0) { return usage_error("--limit must be greater than zero") }
+        if opts.limit.is_some() && opts.all { return usage_error("--limit cannot be used with --all") }
+        if opts.stats && opts.json { return usage_error("--stats cannot be used with --json") }
+        if opts.rebuild && (opts.no_refresh || opts.demo) {
+            return usage_error("--rebuild cannot be used with --no-refresh or --demo")
+        }
+        // Like Clap, validate values and conflicts before printing the skill.
+        // Context needs neither a listing mode nor access to session stores.
+        if opts.agent_context {
+            if opts.json { return usage_error("--agent-context cannot be used with --json") }
+            return emit(context())
+        }
+        if opts.demo && (opts.fixtures is .Some(_) || opts.no_refresh) {
+            return usage_error("--demo uses only built-in sessions")
+        }
+        if opts.fixtures is .Some(root) && (root == "" || !(try std.sys.Fs.exists("$root/.fr-fixtures")).ok().unwrap_or(false)) {
+            return usage_error("--fixtures requires a marked synthetic home")
+        }
+        let listing = opts.json || opts.list || opts.no_tui
+        if opts.picker_report && !opts.picker_refresh { return usage_error("--picker-report requires --picker-refresh") }
+        if opts.picker_refresh && (!opts.json || opts.fixtures.is_some() || opts.demo || opts.rebuild || opts.no_refresh) {
+            return usage_error("a picker refresh requires a live JSON scan")
+        }
+        if !listing && (opts.limit.is_some() || opts.offset.is_some() || opts.all) {
+            return usage_error("--limit, --offset, and --all require --json, --list, or --no-tui")
+        }
+        // The picker discovers all stores so a tab or typed filter can
+        // replace -a. A non-interactive request keeps discovery scoped.
+        let rebuild_only = opts.rebuild && !listing && !opts.stats && (opts.query.clone() ?? "").is_empty()
+        let initial: Option<str> = if !listing && !opts.stats && !rebuild_only {
+            std.mem.replace(mut opts.agent, .None)
+        } else { .None }
+        let background = !listing && !opts.stats && !opts.demo && opts.fixtures is .None && !opts.rebuild && !opts.no_refresh
+        let started = std.sys.Clock.now()
+        let sessions = load_sessions(opts, background) catch {
+            e => {
+                if opts.picker_report { send_refresh(opts, .Failed { issue: refresh_issue(e) }) }
+                if opts.no_refresh && e is .NotFound {
+                    std.sys.Stdio.eprintln("fr-blood: no matching Tallyho cache; run without --no-refresh first")
+                } else if e is .Unsupported {
+                    std.sys.Stdio.eprintln("fr-blood: unsupported session source or Tallyho index version")
+                } else if e is .Corrupt {
+                    std.sys.Stdio.eprintln("fr-blood: corrupt session source or Tallyho index")
+                } else {
+                    std.sys.Stdio.eprintln("fr-blood: cannot load sessions: ${bsqlite.error_text(e)}")
+                }
+                return 1
+            }
+        }
+        defer close_sessions(move sessions)
+        if sessions.merge {
+            send_refresh(opts, .Merging)
+            // The picker already refreshes in a child process. Do the bounded
+            // merge there, after releasing the application refresh lock.
+            let _ = tallyho.maintain(sessions.location) catch {
+                e => { std.sys.Stdio.eprintln("fr-blood: Tallyho maintenance failed: ${query_error(e)}"); .None }
+            }
+        }
+        if opts.picker_report {
+            let report = sessions.report
+            report.elapsed = std.sys.Clock.now() - started
+            return emit(std.json.encode(report))
+        }
+        if opts.rebuild {
+            let count = visible_documents(sessions) catch {
+                e => { std.sys.Stdio.eprintln("fr-blood: ${query_error(e)}"); return 1 }
+            }
+            let elapsed = std.sys.Clock.now() - started
+            std.sys.Stdio.eprintln("Indexed $count sessions in ${decimal(elapsed, 1000000)}ms (${terminal.sanitize_visible(sessions.location)})")
+            if rebuild_only { return 0 }
+        }
+        if opts.stats { return stats(sessions, opts, std.sys.Clock.wall().ns) }
+        if listing {
+            let now = std.sys.Clock.wall().ns
+            if !sessions.utc && tallyho.stats(sessions.index).documents >= 4096 && opts.query is .Some(query) {
+                sessions.calendar = listing_calendar(query, now)
+            }
+            let output = results(sessions, opts, now) catch {
+                e => { std.sys.Stdio.eprintln("fr-blood: ${query_error(e)}"); return 1 }
+            }
+            return display(output, opts.json)
+        }
+        pick(mut sessions, opts, background, initial)
+    }
+}
