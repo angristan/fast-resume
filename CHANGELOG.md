@@ -1,3 +1,9 @@
+## [2.17.2](https://github.com/angristan/fast-resume/compare/v2.17.1...v2.17.2) (2026-12-30)
+
+### Bug Fixes
+
+* **vibe:** read target-runtime sessions under unified/target ([1e8dc34](https://github.com/angristan/fast-resume/commit/1e8dc3458f736d5d73a0740151463d305a9bf61a))
+
 ## [2.17.1](https://github.com/angristan/fast-resume/compare/v2.17.0...v2.17.1) (2026-12-24)
 
 ### Bug Fixes
